@@ -1,0 +1,6 @@
+{
+  "name": "libconcord_napi.so",
+  "types": "./Index.d.ts",
+  "version": "0.1.0",
+  "description": "N-API bridge for Concord Rust core (libconcord.so)"
+}
