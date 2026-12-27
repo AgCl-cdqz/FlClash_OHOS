@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "FlClash OHOS Entry HAP",
+  "main": "",
+  "author": "",
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "libconcord_napi.so": "file:./src/main/cpp/types/libconcord_napi"
+  }
+}

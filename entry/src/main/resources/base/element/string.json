@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "FlClash OHOS entry module"
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "FlClash OHOS main UI ability"
+    },
+    {
+      "name": "entry_ability_label",
+      "value": "FlClash"
+    },
+    {
+      "name": "vpn_ability_desc",
+      "value": "FlClash VPN extension hosting Concord Rust core"
+    }
+  ]
+}
