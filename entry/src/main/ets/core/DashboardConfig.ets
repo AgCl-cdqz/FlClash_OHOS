@@ -242,9 +242,38 @@ export class ProxiesStyleStore {
   }
 }
 
+export interface ThemeColorPreset {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  hex: string; // empty string => follow HarmonyOS system accent color
+}
+
+export const THEME_COLOR_PRESETS: ThemeColorPreset[] = [
+  { id: 'system', nameZh: '系统默认', nameEn: 'System Default', hex: '' },
+  { id: 'blue', nameZh: '鸿蒙蓝', nameEn: 'Harmony Blue', hex: '#0A59F7' },
+  { id: 'emerald', nameZh: '翡翠绿', nameEn: 'Emerald', hex: '#00A870' },
+  { id: 'purple', nameZh: '靛紫', nameEn: 'Indigo', hex: '#6E56CF' },
+  { id: 'orange', nameZh: '琥珀橙', nameEn: 'Amber Orange', hex: '#E8632B' },
+  { id: 'rose', nameZh: '绯红', nameEn: 'Rose', hex: '#E5486A' },
+  { id: 'teal', nameZh: '青碧', nameEn: 'Teal', hex: '#0891B2' },
+];
+
+export function getThemeColorPreset(id: string): ThemeColorPreset {
+  for (let i = 0; i < THEME_COLOR_PRESETS.length; i++) {
+    if (THEME_COLOR_PRESETS[i].id === id) {
+      return THEME_COLOR_PRESETS[i];
+    }
+  }
+  return THEME_COLOR_PRESETS[0];
+}
+
 export interface AppSettingsConfig {
   language: string; // 'zh' | 'en'
+  autoStartVpn: boolean;
   autoKeepAlive: boolean;
+  colorMode: string; // 'system' | 'light' | 'dark'
+  themeColor: string; // 'system' | 'blue' | 'emerald' | 'purple' | 'orange' | 'rose' | 'teal'
 }
 
 export class AppSettingsStore {
@@ -257,15 +286,33 @@ export class AppSettingsStore {
   load(): AppSettingsConfig {
     try {
       if (!fs.accessSync(this.settingsPath)) {
-        return { language: 'zh', autoKeepAlive: false };
+        return {
+          language: 'zh',
+          autoStartVpn: false,
+          autoKeepAlive: false,
+          colorMode: 'system',
+          themeColor: 'system',
+        };
       }
       const parsed = JSON.parse(readTextFile(this.settingsPath)) as AppSettingsConfig;
+      const colorMode = (parsed.colorMode === 'light' || parsed.colorMode === 'dark')
+        ? parsed.colorMode : 'system';
+      const themeColor = getThemeColorPreset(parsed.themeColor ?? 'system').id;
       return {
         language: parsed.language === 'en' ? 'en' : 'zh',
+        autoStartVpn: parsed.autoStartVpn === true,
         autoKeepAlive: parsed.autoKeepAlive === true,
+        colorMode: colorMode,
+        themeColor: themeColor,
       };
     } catch (_err) {
-      return { language: 'zh', autoKeepAlive: false };
+      return {
+        language: 'zh',
+        autoStartVpn: false,
+        autoKeepAlive: false,
+        colorMode: 'system',
+        themeColor: 'system',
+      };
     }
   }
 

@@ -1,5 +1,5 @@
-import { common, Want } from '@kit.AbilityKit';
-import { SymbolGlyphModifier } from '@kit.ArkUI';
+import { common, ConfigurationConstant, Want } from '@kit.AbilityKit';
+import { curves, CustomTheme, SymbolGlyphModifier } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { connection, vpnExtension } from '@kit.NetworkKit';
@@ -26,7 +26,10 @@ import {
   DashboardStore,
   DashboardWidgetMeta,
   ProxiesStyleStore,
+  THEME_COLOR_PRESETS,
+  ThemeColorPreset,
   getProxyCardHeight,
+  getThemeColorPreset,
   getWidgetMeta,
 } from '../core/DashboardConfig';
 import { ProfileStore, generateHexToken32 } from '../core/ProfileStore';
@@ -111,6 +114,7 @@ struct Index {
   @State isConnected: boolean = false;
   @State isVpnMode: boolean = false;
   @State keepAliveOn: boolean = false;
+  @State autoStartVpn: boolean = false;
   @State autoKeepAlive: boolean = false;
   @State proxyMode: string = 'rule';
 
@@ -118,6 +122,9 @@ struct Index {
   @State editingDashboard: boolean = false;
   @State showAddWidgetSheet: boolean = false;
   @State dashboardWidgets: string[] = DEFAULT_DASHBOARD_WIDGET_IDS.slice();
+  @State dashboardLayoutOptions: GridLayoutOptions = { regularSize: [1, 1], irregularIndexes: [0, 1] };
+  @State draggedWidgetId: string = '';
+  @State draggedCardWidth: number = 320;
 
   // Dashboard live metrics
   @State upSpeed: string = '0 B/s';
@@ -162,13 +169,20 @@ struct Index {
 
   @State logs: string[] = [];
   @State appLanguage: string = 'zh';
-  @State settingsSubPage: string = ''; // '' | 'language' | 'appearance' | 'background' | 'logs'
+  @State appColorMode: string = 'system';
+  @State appThemeColor: string = 'system';
+  @State activeSettingsRoute: string = '';
+  @State isSettingsSplit: boolean = false;
 
+  private settingsPathStack: NavPathStack = new NavPathStack();
   private store: ProfileStore | undefined = undefined;
   private dashboardStore: DashboardStore | undefined = undefined;
   private proxiesStyleStore: ProxiesStyleStore | undefined = undefined;
   private appSettingsStore: AppSettingsStore | undefined = undefined;
   private proxiesScroller: Scroller = new Scroller();
+  private dashboardScroller: Scroller = new Scroller();
+  private widgetWidths: Record<string, number> = {};
+  private lastDragSwapMs: number = 0;
   private rpc: ConcordRpcClient = new ConcordRpcClient();
   private keepAlive: BackgroundKeepAlive = new BackgroundKeepAlive();
   private vpnObserver: vpnExtension.VpnObserver | undefined = undefined;
@@ -184,12 +198,17 @@ struct Index {
       this.proxiesStyleStore = new ProxiesStyleStore(context.filesDir);
       this.appSettingsStore = new AppSettingsStore(context.filesDir);
       this.dashboardWidgets = this.dashboardStore.loadWidgets();
+      this.dashboardLayoutOptions = this.buildDashboardLayoutOptions(this.dashboardWidgets);
       const pStyle = this.proxiesStyleStore.load();
       this.proxyColumns = pStyle.columns;
       this.proxyCardHeightMode = pStyle.cardHeightMode;
       const appSettings = this.appSettingsStore.load();
       this.appLanguage = appSettings.language;
+      this.autoStartVpn = appSettings.autoStartVpn;
       this.autoKeepAlive = appSettings.autoKeepAlive;
+      this.appColorMode = appSettings.colorMode;
+      this.appThemeColor = appSettings.themeColor;
+      this.applySystemColorMode(this.appColorMode);
       const def = this.store.ensureDefaultProfile();
       this.profiles = this.store.loadProfiles();
       this.activeProfileId = this.profiles.length > 0 ? this.profiles[0].id : def.id;
@@ -215,24 +234,39 @@ struct Index {
 
     this.refreshIntranetIp();
     this.tryReconnectExistingVpn();
+    if (this.autoStartVpn && !this.isConnected) {
+      this.startVpn();
+    }
   }
 
   onBackPress(): boolean {
-    if (this.currentTab === 3 && this.settingsSubPage.length > 0) {
-      this.settingsSubPage = '';
+    if (this.currentTab === 3 && !this.isSettingsSplit && this.settingsPathStack.size() > 0) {
+      this.settingsPathStack.pop(true);
+      this.activeSettingsRoute = '';
       return true;
-    }
-    if (this.currentTab === 0 && this.editingDashboard) {
-      this.editingDashboard = false;
-      this.showAddWidgetSheet = false;
+    } else if (this.currentTab === 0 && this.editingDashboard) {
+      this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.88) }, () => {
+        this.editingDashboard = false;
+        this.showAddWidgetSheet = false;
+      });
       return true;
-    }
-    if (this.currentTab === 1 && this.proxySearchOpen) {
-      this.proxySearchOpen = false;
-      this.proxySearchQuery = '';
+    } else if (this.currentTab === 1 && this.proxySearchOpen) {
+      this.getUIContext().animateTo({ curve: curves.springMotion(0.30, 0.88) }, () => {
+        this.proxySearchOpen = false;
+        this.proxySearchQuery = '';
+      });
       return true;
     }
     return false;
+  }
+
+  private openSettingsRoute(route: string): void {
+    this.activeSettingsRoute = route;
+    if (this.settingsPathStack.size() > 0) {
+      this.settingsPathStack.replacePathByName(route, null, !this.isSettingsSplit);
+    } else {
+      this.settingsPathStack.pushPathByName(route, null, !this.isSettingsSplit);
+    }
   }
 
   aboutToDisappear(): void {
@@ -289,23 +323,108 @@ struct Index {
     return this.appLanguage === 'zh' ? zh : en;
   }
 
+  private persistAppSettings(): void {
+    this.appSettingsStore?.save({
+      language: this.appLanguage,
+      autoStartVpn: this.autoStartVpn,
+      autoKeepAlive: this.autoKeepAlive,
+      colorMode: this.appColorMode,
+      themeColor: this.appThemeColor,
+    });
+  }
+
   private setAppLanguage(lang: string): void {
     this.appLanguage = lang;
-    this.appSettingsStore?.save({
-      language: lang,
-      autoKeepAlive: this.autoKeepAlive,
-    });
+    this.persistAppSettings();
+  }
+
+  private setAutoStartVpn(enabled: boolean): void {
+    this.autoStartVpn = enabled;
+    this.persistAppSettings();
   }
 
   private setAutoKeepAlive(enabled: boolean): void {
     this.autoKeepAlive = enabled;
-    this.appSettingsStore?.save({
-      language: this.appLanguage,
-      autoKeepAlive: enabled,
-    });
+    this.persistAppSettings();
     if (enabled && !this.keepAliveOn) {
       this.toggleKeepAlive(true);
     }
+  }
+
+  private applySystemColorMode(mode: string): void {
+    const context = this.getHostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      const appCtx = context.getApplicationContext();
+      if (mode === 'dark') {
+        appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+      } else if (mode === 'light') {
+        appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
+      } else {
+        appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      }
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'setColorMode failed: %{public}d %{public}s', e.code, e.message);
+    }
+  }
+
+  private setAppColorMode(mode: string): void {
+    this.appColorMode = mode;
+    this.applySystemColorMode(mode);
+    this.persistAppSettings();
+  }
+
+  private setAppThemeColor(colorId: string): void {
+    this.appThemeColor = colorId;
+    this.persistAppSettings();
+  }
+
+  private accentColor(): ResourceColor {
+    const preset = getThemeColorPreset(this.appThemeColor);
+    return preset.hex.length > 0 ? preset.hex : $r('sys.color.font_emphasize');
+  }
+
+  private accentTint(): ResourceColor {
+    const preset = getThemeColorPreset(this.appThemeColor);
+    return preset.hex.length > 0 ? `#1A${preset.hex.slice(1)}` : '#1A0A59F7';
+  }
+
+  private accentPressedTint(): ResourceColor {
+    const preset = getThemeColorPreset(this.appThemeColor);
+    return preset.hex.length > 0 ? `#2E${preset.hex.slice(1)}` : '#2E0A59F7';
+  }
+
+  private buildCustomTheme(): CustomTheme | undefined {
+    const preset = getThemeColorPreset(this.appThemeColor);
+    if (preset.hex.length === 0) {
+      return undefined;
+    }
+    return {
+      colors: {
+        brand: preset.hex,
+        fontEmphasize: preset.hex,
+        iconEmphasize: preset.hex,
+        compBackgroundEmphasize: preset.hex,
+      },
+    };
+  }
+
+  private colorModeLabel(mode: string): string {
+    if (mode === 'light') {
+      return this.t('浅色', 'Light');
+    }
+    if (mode === 'dark') {
+      return this.t('深色', 'Dark');
+    }
+    return this.t('系统默认', 'System Default');
+  }
+
+  private appearanceSummary(): string {
+    const preset = getThemeColorPreset(this.appThemeColor);
+    return `${this.colorModeLabel(this.appColorMode)} · ${this.t(preset.nameZh, preset.nameEn)}`;
   }
 
   private appendLog(line: string): void {
@@ -1039,8 +1158,22 @@ struct Index {
   }
 
   // Dashboard customization helpers
+  private buildDashboardLayoutOptions(widgets: string[]): GridLayoutOptions {
+    const irregular: number[] = [];
+    for (let i = 0; i < widgets.length; i++) {
+      if (getWidgetMeta(widgets[i])?.wide ?? false) {
+        irregular.push(i);
+      }
+    }
+    return {
+      regularSize: [1, 1],
+      irregularIndexes: irregular,
+    };
+  }
+
   private persistDashboardWidgets(next: string[]): void {
     this.dashboardWidgets = next;
+    this.dashboardLayoutOptions = this.buildDashboardLayoutOptions(next);
     this.dashboardStore?.saveWidgets(next);
   }
 
@@ -1050,7 +1183,9 @@ struct Index {
       return;
     }
     const next = this.dashboardWidgets.filter((item: string) => item !== id);
-    this.persistDashboardWidgets(next);
+    this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.88) }, () => {
+      this.persistDashboardWidgets(next);
+    });
   }
 
   private addDashboardWidget(id: string): void {
@@ -1062,17 +1197,19 @@ struct Index {
     this.persistDashboardWidgets(next);
   }
 
-  private moveDashboardWidget(id: string, delta: number): void {
-    const list = this.dashboardWidgets.slice();
-    const idx = list.indexOf(id);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= list.length) {
+  private reorderDashboardWidgetInMemory(fromIndex: number, toIndex: number): void {
+    if (fromIndex < 0 || fromIndex >= this.dashboardWidgets.length) {
       return;
     }
-    const tmp = list[idx];
-    list[idx] = list[target];
-    list[target] = tmp;
-    this.persistDashboardWidgets(list);
+    const clampedTo = Math.max(0, Math.min(toIndex, this.dashboardWidgets.length - 1));
+    if (fromIndex === clampedTo) {
+      return;
+    }
+    const next = this.dashboardWidgets.slice();
+    const moved = next.splice(fromIndex, 1)[0];
+    next.splice(clampedTo, 0, moved);
+    this.dashboardWidgets = next;
+    this.dashboardLayoutOptions = this.buildDashboardLayoutOptions(next);
   }
 
   private resetDashboardWidgets(): void {
@@ -1114,42 +1251,36 @@ struct Index {
 
   @Builder
   CardEditControls(widgetId: string) {
-    if (this.editingDashboard) {
-      Row({ space: 6 }) {
-        Button('↑')
-          .height(26)
-          .width(30)
-          .padding(0)
+    if (this.editingDashboard && (getWidgetMeta(widgetId)?.removable ?? true)) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.xmark'))
           .fontSize(12)
-          .backgroundColor('#E5E7EB')
-          .fontColor('#1F2937')
-          .onClick(() => {
-            this.moveDashboardWidget(widgetId, -1);
-          })
-        Button('↓')
-          .height(26)
-          .width(30)
-          .padding(0)
-          .fontSize(12)
-          .backgroundColor('#E5E7EB')
-          .fontColor('#1F2937')
-          .onClick(() => {
-            this.moveDashboardWidget(widgetId, 1);
-          })
-        if (getWidgetMeta(widgetId)?.removable ?? true) {
-          Button('×')
-            .height(26)
-            .width(30)
-            .padding(0)
-            .fontSize(14)
-            .backgroundColor('#FEE2E2')
-            .fontColor('#DC2626')
-            .onClick(() => {
-              this.removeDashboardWidget(widgetId);
-            })
-        }
+          .fontColor(['#DC2626'])
       }
+      .width(24)
+      .height(24)
+      .backgroundColor('#1FDC2626')
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+      .onClick(() => {
+        this.removeDashboardWidget(widgetId);
+      })
+    } else {
+      // Reserve exact 24vp height in normal mode so toggling edit mode never changes card height.
+      Column()
+        .width(0)
+        .height(24)
     }
+  }
+
+  @Builder
+  DashboardDragPreview() {
+    Column() {
+      this.RenderDashboardWidget(this.draggedWidgetId)
+    }
+    .width(this.draggedCardWidth)
+    .backgroundColor(Color.Transparent)
+    .borderRadius(16)
+    .clip(true)
   }
 
   private displayStatusText(): string {
@@ -1209,67 +1340,57 @@ struct Index {
 
   @Builder
   StatusWidgetCard() {
-    Column({ space: 12 }) {
-      Row() {
-        Column({ space: 3 }) {
-          Row({ space: 8 }) {
-            Column()
-              .width(10)
-              .height(10)
-              .borderRadius(5)
-              .backgroundColor(this.isConnected ? '#0A8A3C' : '#9CA3AF')
-            Text(this.displayStatusText())
-              .fontSize(18)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.isConnected ? '#0A8A3C' : '#111827')
-          }
-          Text(this.isConnected
-            ? `${this.getPrimaryGroup()?.now ?? this.modeLabel(this.proxyMode)}  ·  ${this.uptimeText}`
-            : `${this.t('配置', 'Profile')}: ${this.getActiveProfile()?.name ?? this.t('无', 'None')}`)
-            .fontSize(13)
-            .fontColor('#666666')
+    Row({ space: 12 }) {
+      Column({ space: 4 }) {
+        Row({ space: 8 }) {
+          Column()
+            .width(10)
+            .height(10)
+            .borderRadius(5)
+            .backgroundColor(this.isConnected ? '#0A8A3C' : $r('sys.color.font_secondary'))
+          Text(this.displayStatusText())
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.isConnected ? '#0A8A3C' : $r('sys.color.font_primary'))
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        this.CardEditControls('status')
+        Text(this.isConnected
+          ? `${this.getPrimaryGroup()?.now ?? this.modeLabel(this.proxyMode)}  ·  ${this.uptimeText}`
+          : `${this.t('配置', 'Profile')}: ${this.getActiveProfile()?.name ?? this.t('无', 'None')}`)
+          .fontSize(13)
+          .fontColor($r('sys.color.font_secondary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
-      if (!this.editingDashboard) {
-        Row({ space: 10 }) {
-          if (!this.isConnected) {
-            Button(this.t('启动 VPN', 'Start VPN'))
-              .layoutWeight(1)
-              .backgroundColor('#0A59F7')
-              .onClick(() => {
-                this.startVpn();
-              })
-            Button(this.t('本地代理', 'Local Proxy'))
-              .layoutWeight(1)
-              .backgroundColor('#4B5563')
-              .onClick(() => {
-                this.startLocalProxyMode();
-              })
+      Button(this.isConnected ? this.t('停止 VPN', 'Stop VPN') : this.t('启动 VPN', 'Start VPN'))
+        .height(36)
+        .padding({ left: 18, right: 18 })
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .backgroundColor(this.isConnected ? '#DC2626' : this.accentColor())
+        .fontColor('#FFFFFF')
+        .onClick(() => {
+          if (this.editingDashboard) {
+            return;
+          }
+          if (this.isConnected) {
+            this.stopVpn();
           } else {
-            Button(this.isVpnMode ? this.t('停止 VPN', 'Stop VPN') : this.t('停止本地内核', 'Stop Local Core'))
-              .layoutWeight(1)
-              .backgroundColor('#DC2626')
-              .onClick(() => {
-                this.stopVpn();
-              })
+            this.startVpn();
           }
-        }
-        .width('100%')
-      }
+        })
     }
     .width('100%')
+    .alignItems(VerticalAlign.Center)
     .padding(16)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1280,7 +1401,7 @@ struct Index {
         Text(this.t('网络速度', 'Network Speed'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('networkSpeed')
       }
@@ -1290,11 +1411,11 @@ struct Index {
         Column({ space: 2 }) {
           Text(this.t('↑ 上传', '↑ Upload'))
             .fontSize(12)
-            .fontColor('#666666')
+            .fontColor($r('sys.color.font_secondary'))
           Text(this.upSpeed)
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1302,11 +1423,11 @@ struct Index {
         Column({ space: 2 }) {
           Text(this.t('↓ 下载', '↓ Download'))
             .fontSize(12)
-            .fontColor('#666666')
+            .fontColor($r('sys.color.font_secondary'))
           Text(this.downSpeed)
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#0A59F7')
+            .fontColor(this.accentColor())
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1319,7 +1440,7 @@ struct Index {
           Column()
             .layoutWeight(1)
             .height(Math.max(4, Math.min(36, Math.round((val / this.getMaxSpeedSample()) * 36))))
-            .backgroundColor(val > 0 ? '#0A59F7' : '#D1D5DB')
+            .backgroundColor(val > 0 ? this.accentColor() : $r('sys.color.comp_background_tertiary'))
             .borderRadius(3)
         }, (val: number, idx: number) => `${idx}_${val}`)
       }
@@ -1329,11 +1450,12 @@ struct Index {
     }
     .width('100%')
     .padding(16)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1344,7 +1466,7 @@ struct Index {
         Text(this.t('出站模式', 'Outbound Mode'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('outboundMode')
       }
@@ -1356,8 +1478,8 @@ struct Index {
             .layoutWeight(1)
             .height(34)
             .fontSize(12)
-            .backgroundColor(this.proxyMode === mode ? '#0A59F7' : '#E5E7EB')
-            .fontColor(this.proxyMode === mode ? '#FFFFFF' : '#1F2937')
+            .backgroundColor(this.proxyMode === mode ? this.accentColor() : $r('sys.color.comp_background_tertiary'))
+            .fontColor(this.proxyMode === mode ? '#FFFFFF' : $r('sys.color.font_primary'))
             .onClick(() => {
               if (!this.editingDashboard) {
                 this.switchMode(mode);
@@ -1369,11 +1491,12 @@ struct Index {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1384,7 +1507,7 @@ struct Index {
         Text(this.t('流量统计', 'Traffic Usage'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('trafficUsage')
       }
@@ -1394,10 +1517,11 @@ struct Index {
         Column({ space: 2 }) {
           Text(this.t('总上传', 'Total Up'))
             .fontSize(11)
-            .fontColor('#666666')
+            .fontColor($r('sys.color.font_secondary'))
           Text(this.totalUp)
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1405,10 +1529,11 @@ struct Index {
         Column({ space: 2 }) {
           Text(this.t('总下载', 'Total Down'))
             .fontSize(11)
-            .fontColor('#666666')
+            .fontColor($r('sys.color.font_secondary'))
           Text(this.totalDown)
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1417,11 +1542,12 @@ struct Index {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1432,7 +1558,7 @@ struct Index {
         Text(this.t('内网 IP', 'Intranet IP'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('intranetIp')
       }
@@ -1442,17 +1568,19 @@ struct Index {
         .fontSize(17)
         .fontWeight(FontWeight.Bold)
         .fontFamily('monospace')
-        .fontColor('#111827')
+        .fontColor($r('sys.color.font_primary'))
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       if (!this.editingDashboard) {
         this.refreshIntranetIp();
@@ -1467,7 +1595,7 @@ struct Index {
         Text(this.t('内存信息', 'Memory Info'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('memoryInfo')
       }
@@ -1476,16 +1604,17 @@ struct Index {
       Text(this.memoryRss)
         .fontSize(17)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#111827')
+        .fontColor($r('sys.color.font_primary'))
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1496,7 +1625,7 @@ struct Index {
         Text(this.t('配置', 'Profile'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('profiles')
       }
@@ -1505,19 +1634,21 @@ struct Index {
       Text(this.getActiveProfile()?.name ?? this.t('无', 'None'))
         .fontSize(16)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#111827')
+        .fontColor($r('sys.color.font_primary'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       if (!this.editingDashboard) {
         this.currentTab = 2;
@@ -1532,7 +1663,7 @@ struct Index {
         Text(this.t('策略组', 'Proxy Group'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('proxyGroups')
       }
@@ -1541,19 +1672,21 @@ struct Index {
       Text(this.getPrimaryGroup()?.now ?? (this.isConnected ? this.t('自动', 'Auto') : '--'))
         .fontSize(16)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#0A59F7')
+        .fontColor(this.accentColor())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       if (!this.editingDashboard) {
         this.currentTab = 1;
@@ -1568,7 +1701,7 @@ struct Index {
         Text(this.t('连接统计', 'Connections'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('connectionStats')
       }
@@ -1577,16 +1710,17 @@ struct Index {
       Text(`${this.openConnections} TCP · ${this.udpFlows} UDP`)
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#111827')
+        .fontColor($r('sys.color.font_primary'))
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1597,7 +1731,7 @@ struct Index {
         Text('Keep-Alive')
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('keepAlive')
       }
@@ -1607,7 +1741,7 @@ struct Index {
         Text(this.keepAliveOn ? 'Running' : 'Off')
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.keepAliveOn ? '#0A8A3C' : '#666666')
+          .fontColor(this.keepAliveOn ? '#0A8A3C' : $r('sys.color.font_secondary'))
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.keepAliveOn })
           .enabled(!this.editingDashboard)
@@ -1619,11 +1753,12 @@ struct Index {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1634,7 +1769,7 @@ struct Index {
         Text('VPN')
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('vpnButton')
       }
@@ -1644,7 +1779,7 @@ struct Index {
         Text(this.isConnected && this.isVpnMode ? this.t('已开启', 'Active') : this.t('已停止', 'Stopped'))
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.isConnected && this.isVpnMode ? '#0A8A3C' : '#666666')
+          .fontColor(this.isConnected && this.isVpnMode ? '#0A8A3C' : $r('sys.color.font_secondary'))
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.isConnected && this.isVpnMode })
           .enabled(!this.editingDashboard)
@@ -1660,11 +1795,12 @@ struct Index {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1675,7 +1811,7 @@ struct Index {
         Text(this.t('网络接管', 'Network Takeover'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('networkTakeover')
       }
@@ -1686,16 +1822,17 @@ struct Index {
         : this.t('未启用', 'Inactive'))
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
-        .fontColor(this.isConnected ? '#0A59F7' : '#666666')
+        .fontColor(this.isConnected ? this.accentColor() : $r('sys.color.font_secondary'))
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
   }
 
@@ -1706,7 +1843,7 @@ struct Index {
         Text(this.t('服务状态', 'Service Status'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#4B5563')
+          .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
         this.CardEditControls('serviceStatus')
       }
@@ -1716,24 +1853,26 @@ struct Index {
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
         .fontFamily('monospace')
-        .fontColor(this.exitDelayMs > 0 ? '#0A8A3C' : '#111827')
+        .fontColor(this.exitDelayMs > 0 ? '#0A8A3C' : $r('sys.color.font_primary'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       if (this.exitDelayMs > 0) {
         Text(`${this.exitDelayMs} ms`)
           .fontSize(11)
-          .fontColor('#666666')
+          .fontColor($r('sys.color.font_secondary'))
       }
     }
     .width('100%')
     .padding(14)
-    .backgroundColor('#F4F6FA')
+    .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
     .border({
-      width: this.editingDashboard ? 1.5 : 0,
-      color: '#0A59F7',
+      width: 1,
+      color: this.editingDashboard ? $r('sys.color.comp_divider') : Color.Transparent,
+      style: BorderStyle.Dashed,
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       if (!this.editingDashboard) {
         this.probeServiceStatus();
@@ -1771,66 +1910,64 @@ struct Index {
   }
 
   @Builder
-  AddWidgetSheetContent() {
-    Column({ space: 12 }) {
-      Row() {
-        Text(this.t('添加仪表盘模块', 'Add Dashboard Module'))
-          .fontSize(18)
-          .fontWeight(FontWeight.Bold)
-          .layoutWeight(1)
-        Button(this.t('关闭', 'Close'))
-          .height(32)
-          .backgroundColor('#E5E7EB')
-          .fontColor('#1F2937')
-          .onClick(() => {
-            this.showAddWidgetSheet = false;
-          })
-      }
-      .width('100%')
+  AddWidgetPopupContent() {
+    Column({ space: 10 }) {
+      Text(this.t('添加仪表盘模块', 'Add Dashboard Module'))
+        .fontSize(15)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('sys.color.font_primary'))
+        .width('100%')
 
       if (this.getAvailableWidgetsToAdd().length === 0) {
         Text(this.t('所有可用模块均已添加到仪表盘。', 'All available modules are already on the Dashboard.'))
-          .fontSize(14)
-          .fontColor('#666666')
-          .margin({ top: 20, bottom: 20 })
+          .fontSize(13)
+          .fontColor($r('sys.color.font_secondary'))
+          .padding({ top: 10, bottom: 10 })
       } else {
-        List({ space: 8 }) {
+        List({ space: 6 }) {
           ForEach(this.getAvailableWidgetsToAdd(), (meta: DashboardWidgetMeta) => {
             ListItem() {
-              Row() {
-                Column({ space: 3 }) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
                   Text(this.t(meta.titleZh, meta.title))
-                    .fontSize(15)
+                    .fontSize(14)
                     .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_primary'))
                   Text(this.t(meta.descriptionZh, meta.description))
-                    .fontSize(12)
-                    .fontColor('#666666')
+                    .fontSize(11)
+                    .fontColor($r('sys.color.font_secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
 
-                Button(this.t('+ 添加', '+ Add'))
-                  .height(30)
-                  .fontSize(12)
-                  .backgroundColor('#0A59F7')
-                  .onClick(() => {
-                    this.addDashboardWidget(meta.id);
-                  })
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.plus'))
+                    .fontSize(14)
+                    .fontColor([this.accentColor()])
+                }
+                .width(28)
+                .height(28)
+                .backgroundColor(this.accentTint())
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                .onClick(() => {
+                  this.addDashboardWidget(meta.id);
+                })
               }
               .width('100%')
-              .padding(12)
-              .backgroundColor('#F4F6FA')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
               .borderRadius(12)
             }
           }, (meta: DashboardWidgetMeta) => `${meta.id}_${this.appLanguage}`)
         }
         .width('100%')
-        .layoutWeight(1)
+        .constraintSize({ maxHeight: 320 })
       }
     }
-    .padding(16)
-    .width('100%')
-    .height('100%')
+    .padding(14)
+    .width(288)
   }
 
   @Builder
@@ -1841,30 +1978,42 @@ struct Index {
         Text(this.t('仪表盘', 'Dashboard'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
+          .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
 
         if (this.editingDashboard) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.plus'))
               .fontSize(18)
-              .fontColor(['#0A59F7'])
+              .fontColor([this.accentColor()])
           }
           .width(36)
           .height(36)
-          .backgroundColor('#EBF2FF')
+          .backgroundColor(this.accentTint())
           .onClick(() => {
-            this.showAddWidgetSheet = true;
+            this.showAddWidgetSheet = !this.showAddWidgetSheet;
+          })
+          .bindPopup(this.showAddWidgetSheet, {
+            builder: this.AddWidgetPopupContent,
+            placement: Placement.BottomRight,
+            enableArrow: true,
+            autoCancel: true,
+            radius: 16,
+            onStateChange: (e) => {
+              if (!e.isVisible) {
+                this.showAddWidgetSheet = false;
+              }
+            },
           })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.arrow_clockwise'))
               .fontSize(18)
-              .fontColor(['#1F2937'])
+              .fontColor([$r('sys.color.font_primary')])
           }
           .width(36)
           .height(36)
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_primary'))
           .onClick(() => {
             this.resetDashboardWidgets();
           })
@@ -1876,58 +2025,107 @@ struct Index {
           }
           .width(36)
           .height(36)
-          .backgroundColor('#0A59F7')
+          .backgroundColor(this.accentColor())
           .onClick(() => {
-            this.editingDashboard = false;
-            this.showAddWidgetSheet = false;
+            this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.88) }, () => {
+              this.editingDashboard = false;
+              this.showAddWidgetSheet = false;
+            });
           })
         } else {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.square_and_pencil'))
               .fontSize(18)
-              .fontColor(['#1F2937'])
+              .fontColor([$r('sys.color.font_primary')])
           }
           .width(36)
           .height(36)
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_primary'))
           .onClick(() => {
-            this.editingDashboard = true;
+            this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.88) }, () => {
+              this.editingDashboard = true;
+            });
           })
         }
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 10 })
 
-      Scroll() {
-        GridRow({
-          columns: { sm: 2, md: 4, lg: 4 },
-          gutter: { x: 12, y: 12 },
-        }) {
-          ForEach(this.dashboardWidgets, (widgetId: string) => {
-            GridCol({
-              span: {
-                sm: (getWidgetMeta(widgetId)?.wide ?? false) ? 2 : 1,
-                md: (getWidgetMeta(widgetId)?.wide ?? false) ? 4 : 2,
-                lg: (getWidgetMeta(widgetId)?.wide ?? false) ? 4 : 2,
-              },
-            }) {
-              this.RenderDashboardWidget(widgetId)
-            }
-          }, (widgetId: string) => `${widgetId}_${this.editingDashboard}_${this.dashboardWidgets.indexOf(widgetId)}`)
-        }
-        .padding({ left: 16, right: 16, bottom: 88 })
+      if (this.editingDashboard) {
+        Text(this.t('长按并拖动卡片以调整顺序', 'Long-press and drag cards to reorder'))
+          .fontSize(12)
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%')
+          .padding({ left: 18, right: 16, bottom: 8 })
+          .transition(TransitionEffect.OPACITY
+            .combine(TransitionEffect.translate({ y: -6 }))
+            .animation({ curve: curves.springMotion(0.30, 0.88) }))
       }
+
+      Grid(this.dashboardScroller, this.dashboardLayoutOptions) {
+        ForEach(this.dashboardWidgets, (widgetId: string) => {
+          GridItem() {
+            this.RenderDashboardWidget(widgetId)
+          }
+          .opacity(this.draggedWidgetId === widgetId ? 0.22 : 1)
+          .onAreaChange((_oldVal: Area, newVal: Area) => {
+            const w = Number(newVal.width);
+            if (w > 0) {
+              this.widgetWidths[widgetId] = w;
+            }
+          })
+        }, (widgetId: string) => widgetId)
+      }
+      .columnsTemplate('1fr 1fr')
+      .columnsGap(12)
+      .rowsGap(12)
+      .padding({ left: 16, right: 16, bottom: 88 })
       .layoutWeight(1)
       .width('100%')
-      .align(Alignment.Top)
+      .editMode(this.editingDashboard)
+      .supportAnimation(false)
+      .onItemDragStart((_event: ItemDragInfo, itemIndex: number) => {
+        if (itemIndex >= 0 && itemIndex < this.dashboardWidgets.length) {
+          const id = this.dashboardWidgets[itemIndex];
+          this.draggedWidgetId = id;
+          this.draggedCardWidth = this.widgetWidths[id] ?? 320;
+          this.lastDragSwapMs = 0;
+        }
+        return this.DashboardDragPreview();
+      })
+      .onItemDragMove((_event: ItemDragInfo, _itemIndex: number, insertIndex: number) => {
+        if (this.draggedWidgetId.length === 0 || insertIndex < 0 || insertIndex >= this.dashboardWidgets.length) {
+          return;
+        }
+        const now = Date.now();
+        if (now - this.lastDragSwapMs < 180) {
+          return;
+        }
+        const fromIdx = this.dashboardWidgets.indexOf(this.draggedWidgetId);
+        if (fromIdx < 0 || fromIdx === insertIndex) {
+          return;
+        }
+        this.lastDragSwapMs = now;
+        this.getUIContext().animateTo({ curve: curves.springMotion(0.30, 0.88) }, () => {
+          this.reorderDashboardWidgetInMemory(fromIdx, insertIndex);
+        });
+      })
+      .onItemDrop((_event: ItemDragInfo, _itemIndex: number, insertIndex: number, isSuccess: boolean) => {
+        if (isSuccess && this.draggedWidgetId.length > 0 && insertIndex >= 0 &&
+          insertIndex < this.dashboardWidgets.length) {
+          const fromIdx = this.dashboardWidgets.indexOf(this.draggedWidgetId);
+          if (fromIdx >= 0 && fromIdx !== insertIndex) {
+            this.getUIContext().animateTo({ curve: curves.springMotion(0.30, 0.88) }, () => {
+              this.reorderDashboardWidgetInMemory(fromIdx, insertIndex);
+            });
+          }
+        }
+        this.dashboardStore?.saveWidgets(this.dashboardWidgets);
+        this.draggedWidgetId = '';
+      })
     }
     .width('100%')
     .height('100%')
-    .bindSheet($$this.showAddWidgetSheet, this.AddWidgetSheetContent(), {
-      height: SheetSize.MEDIUM,
-      showClose: false,
-      dragBar: true,
-    })
   }
 
   @Builder
@@ -1936,21 +2134,21 @@ struct Index {
       Text(this.t('代理样式', 'Proxies Style'))
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#111827')
+        .fontColor($r('sys.color.font_primary'))
         .width('100%')
 
       Column({ space: 6 }) {
         Text(this.t('布局', 'Layout'))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#6B7280')
+          .fontColor($r('sys.color.font_secondary'))
         Row({ space: 8 }) {
           Button(this.t('单栏', '1 Col'))
             .layoutWeight(1)
             .height(34)
             .fontSize(12)
-            .backgroundColor(this.proxyColumns === 1 ? '#0A59F7' : '#E5E7EB')
-            .fontColor(this.proxyColumns === 1 ? '#FFFFFF' : '#1F2937')
+            .backgroundColor(this.proxyColumns === 1 ? this.accentColor() : $r('sys.color.comp_background_tertiary'))
+            .fontColor(this.proxyColumns === 1 ? '#FFFFFF' : $r('sys.color.font_primary'))
             .onClick(() => {
               this.updateProxiesStyle(1, this.proxyCardHeightMode);
             })
@@ -1958,8 +2156,8 @@ struct Index {
             .layoutWeight(1)
             .height(34)
             .fontSize(12)
-            .backgroundColor(this.proxyColumns === 2 ? '#0A59F7' : '#E5E7EB')
-            .fontColor(this.proxyColumns === 2 ? '#FFFFFF' : '#1F2937')
+            .backgroundColor(this.proxyColumns === 2 ? this.accentColor() : $r('sys.color.comp_background_tertiary'))
+            .fontColor(this.proxyColumns === 2 ? '#FFFFFF' : $r('sys.color.font_primary'))
             .onClick(() => {
               this.updateProxiesStyle(2, this.proxyCardHeightMode);
             })
@@ -1973,7 +2171,7 @@ struct Index {
         Text(this.t('尺寸', 'Size'))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#6B7280')
+          .fontColor($r('sys.color.font_secondary'))
         Row({ space: 6 }) {
           ForEach(['compact', 'standard', 'loose'], (mode: string) => {
             Button(mode === 'compact'
@@ -1983,8 +2181,8 @@ struct Index {
               .height(34)
               .fontSize(12)
               .padding({ left: 4, right: 4 })
-              .backgroundColor(this.proxyCardHeightMode === mode ? '#0A59F7' : '#E5E7EB')
-              .fontColor(this.proxyCardHeightMode === mode ? '#FFFFFF' : '#1F2937')
+              .backgroundColor(this.proxyCardHeightMode === mode ? this.accentColor() : $r('sys.color.comp_background_tertiary'))
+              .fontColor(this.proxyCardHeightMode === mode ? '#FFFFFF' : $r('sys.color.font_primary'))
               .onClick(() => {
                 this.updateProxiesStyle(this.proxyColumns, mode);
               })
@@ -2007,34 +2205,37 @@ struct Index {
         Text(this.t('代理', 'Proxies'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
+          .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
 
         // 1. Search icon
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph(this.proxySearchOpen ? $r('sys.symbol.xmark') : $r('sys.symbol.magnifyingglass'))
             .fontSize(18)
-            .fontColor([this.proxySearchOpen ? '#0A59F7' : '#1F2937'])
+            .fontColor([this.proxySearchOpen ? this.accentColor() : $r('sys.color.font_primary')])
+            .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.proxySearchOpen)
         }
         .width(36)
         .height(36)
-        .backgroundColor(this.proxySearchOpen ? '#EBF2FF' : '#F4F6FA')
+        .backgroundColor(this.proxySearchOpen ? this.accentTint() : $r('sys.color.comp_background_primary'))
         .onClick(() => {
-          this.proxySearchOpen = !this.proxySearchOpen;
-          if (!this.proxySearchOpen) {
-            this.proxySearchQuery = '';
-          }
+          this.getUIContext().animateTo({ curve: curves.springMotion(0.30, 0.88) }, () => {
+            this.proxySearchOpen = !this.proxySearchOpen;
+            if (!this.proxySearchOpen) {
+              this.proxySearchQuery = '';
+            }
+          });
         })
 
         // 2. Batch delay test (lightning bolt icon)
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.bolt_fill'))
             .fontSize(18)
-            .fontColor([this.batchTestingDelay ? '#0A59F7' : '#1F2937'])
+            .fontColor([this.batchTestingDelay ? this.accentColor() : $r('sys.color.font_primary')])
         }
         .width(36)
         .height(36)
-        .backgroundColor(this.batchTestingDelay ? '#EBF2FF' : '#F4F6FA')
+        .backgroundColor(this.batchTestingDelay ? this.accentTint() : $r('sys.color.comp_background_primary'))
         .enabled(this.isConnected && !this.batchTestingDelay)
         .onClick(() => {
           this.batchTestAllNodesDelay();
@@ -2044,11 +2245,11 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.scope'))
             .fontSize(18)
-            .fontColor(['#1F2937'])
+            .fontColor([$r('sys.color.font_primary')])
         }
         .width(36)
         .height(36)
-        .backgroundColor('#F4F6FA')
+        .backgroundColor($r('sys.color.comp_background_primary'))
         .enabled(this.isConnected)
         .onClick(() => {
           this.locateCurrentNode();
@@ -2058,11 +2259,11 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
             .fontSize(18)
-            .fontColor([this.showProxiesStyleSheet ? '#0A59F7' : '#1F2937'])
+            .fontColor([this.showProxiesStyleSheet ? this.accentColor() : $r('sys.color.font_primary')])
         }
         .width(36)
         .height(36)
-        .backgroundColor(this.showProxiesStyleSheet ? '#EBF2FF' : '#F4F6FA')
+        .backgroundColor(this.showProxiesStyleSheet ? this.accentTint() : $r('sys.color.comp_background_primary'))
         .onClick(() => {
           this.showProxiesStyleSheet = !this.showProxiesStyleSheet;
         })
@@ -2086,8 +2287,11 @@ struct Index {
         TextInput({ placeholder: this.t('按名称搜索节点...', 'Search nodes by name...'), text: this.proxySearchQuery })
           .height(38)
           .margin({ left: 16, right: 16 })
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_primary'))
           .borderRadius(12)
+          .transition(TransitionEffect.OPACITY
+            .combine(TransitionEffect.translate({ y: -8 }))
+            .animation({ curve: curves.springMotion(0.30, 0.88) }))
           .onChange((val: string) => {
             this.proxySearchQuery = val;
           })
@@ -2096,9 +2300,9 @@ struct Index {
       if (this.groups.length === 0) {
         Text(this.isConnected
           ? this.t('当前配置无可用策略组', 'No proxy groups in active profile')
-          : this.t('请先启动 VPN 或本地代理', 'Start VPN or Local Proxy first'))
+          : this.t('请先启动 VPN', 'Start VPN first'))
           .fontSize(14)
-          .fontColor('#666666')
+          .fontColor($r('sys.color.font_secondary'))
           .margin({ top: 32 })
       } else {
         Scroll() {
@@ -2107,8 +2311,10 @@ struct Index {
               Button(group.name)
                 .height(34)
                 .fontSize(13)
-                .backgroundColor(this.selectedGroupName === group.name ? '#0A59F7' : '#F4F6FA')
-                .fontColor(this.selectedGroupName === group.name ? '#FFFFFF' : '#1F2937')
+                .backgroundColor(this.selectedGroupName === group.name
+                  ? this.accentColor()
+                  : $r('sys.color.comp_background_primary'))
+                .fontColor(this.selectedGroupName === group.name ? '#FFFFFF' : $r('sys.color.font_primary'))
                 .onClick(() => {
                   this.selectedGroupName = group.name;
                 })
@@ -2128,7 +2334,9 @@ struct Index {
                 Text(nodeName)
                   .fontSize(14)
                   .fontWeight(this.getSelectedGroup()?.now === nodeName ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.getSelectedGroup()?.now === nodeName ? '#0A59F7' : '#111827')
+                  .fontColor(this.getSelectedGroup()?.now === nodeName
+                    ? this.accentColor()
+                    : $r('sys.color.font_primary'))
                   .maxLines(this.proxyCardHeightMode === 'compact' ? 1 : 2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
@@ -2139,7 +2347,7 @@ struct Index {
                 Row() {
                   Text(this.nodeTypeMap[nodeName] ?? '')
                     .fontSize(12)
-                    .fontColor('#6B7280')
+                    .fontColor($r('sys.color.font_secondary'))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
@@ -2153,7 +2361,7 @@ struct Index {
                       .fontSize(12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.delayMap[nodeName] === -999
-                        ? '#9CA3AF'
+                        ? $r('sys.color.font_secondary')
                         : (this.delayMap[nodeName] > 0
                           ? (this.delayMap[nodeName] < 200 ? '#0A8A3C' : (this.delayMap[nodeName] < 500 ? '#D97706' : '#DC2626'))
                           : '#DC2626'))
@@ -2170,14 +2378,18 @@ struct Index {
               .borderRadius(14)
               .border({
                 width: this.getSelectedGroup()?.now === nodeName ? 1.5 : 0,
-                color: '#0A59F7',
+                color: this.accentColor(),
               })
               .stateStyles({
                 normal: {
-                  .backgroundColor(this.getSelectedGroup()?.now === nodeName ? '#EBF2FF' : '#F4F6FA')
+                  .backgroundColor(this.getSelectedGroup()?.now === nodeName
+                    ? this.accentTint()
+                    : $r('sys.color.comp_background_primary'))
                 },
                 pressed: {
-                  .backgroundColor(this.getSelectedGroup()?.now === nodeName ? '#D6E4FF' : '#E5E7EB')
+                  .backgroundColor(this.getSelectedGroup()?.now === nodeName
+                    ? this.accentPressedTint()
+                    : $r('sys.color.comp_background_tertiary'))
                 },
               })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -2211,18 +2423,20 @@ struct Index {
           Text(this.t('链接导入', 'Import URL'))
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.chevron_left'))
               .fontSize(14)
-              .fontColor(['#4B5563'])
+              .fontColor([$r('sys.color.font_primary')])
           }
           .width(28)
           .height(28)
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .onClick(() => {
-            this.profileAddPopupMode = 'menu';
+            this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.86) }, () => {
+              this.profileAddPopupMode = 'menu';
+            });
           })
         }
         .width('100%')
@@ -2230,7 +2444,7 @@ struct Index {
         TextInput({ placeholder: this.t('配置名称（可选）', 'Profile name (optional)'), text: this.subNameInput })
           .height(38)
           .fontSize(13)
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .borderRadius(10)
           .onChange((val: string) => {
             this.subNameInput = val;
@@ -2239,7 +2453,7 @@ struct Index {
         TextInput({ placeholder: 'https://example.com/clash.yaml', text: this.subUrlInput })
           .height(38)
           .fontSize(13)
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .borderRadius(10)
           .onChange((val: string) => {
             this.subUrlInput = val;
@@ -2250,26 +2464,33 @@ struct Index {
           .width('100%')
           .height(36)
           .fontSize(13)
-          .backgroundColor('#0A59F7')
+          .backgroundColor(this.accentColor())
           .onClick(() => {
             this.importSubscription();
           })
       }
       .padding(14)
       .width(280)
+      .transition(TransitionEffect.OPACITY
+        .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
+        .animation({ curve: curves.springMotion(0.32, 0.86) }))
     } else {
       Column({ space: 4 }) {
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.qrcode'))
             .fontSize(18)
-            .fontColor(['#1F2937'])
+            .fontColor([$r('sys.color.font_primary')])
           Text(this.t('二维码导入', 'QR Code'))
             .fontSize(14)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 10, bottom: 10 })
         .borderRadius(10)
+        .stateStyles({
+          normal: { .backgroundColor(Color.Transparent) },
+          pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+        })
         .onClick(() => {
           this.scanQrCodeToImport();
         })
@@ -2277,14 +2498,18 @@ struct Index {
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.doc'))
             .fontSize(18)
-            .fontColor(['#1F2937'])
+            .fontColor([$r('sys.color.font_primary')])
           Text(this.t('文件导入', 'File'))
             .fontSize(14)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 10, bottom: 10 })
         .borderRadius(10)
+        .stateStyles({
+          normal: { .backgroundColor(Color.Transparent) },
+          pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+        })
         .onClick(() => {
           this.pickFileToImport();
         })
@@ -2292,20 +2517,29 @@ struct Index {
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.link'))
             .fontSize(18)
-            .fontColor(['#1F2937'])
+            .fontColor([$r('sys.color.font_primary')])
           Text(this.t('链接导入', 'URL'))
             .fontSize(14)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 10, bottom: 10 })
         .borderRadius(10)
+        .stateStyles({
+          normal: { .backgroundColor(Color.Transparent) },
+          pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+        })
         .onClick(() => {
-          this.profileAddPopupMode = 'link';
+          this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.86) }, () => {
+            this.profileAddPopupMode = 'link';
+          });
         })
       }
       .padding(6)
       .width(168)
+      .transition(TransitionEffect.OPACITY
+        .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
+        .animation({ curve: curves.springMotion(0.32, 0.86) }))
     }
   }
 
@@ -2313,7 +2547,7 @@ struct Index {
   ProfileContextMenu(item: ProfileItem) {
     Menu() {
       MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.square_and_pencil')).fontColor(['#1F2937']),
+        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.square_and_pencil')).fontColor([$r('sys.color.font_primary')]),
         content: this.t('编辑', 'Edit'),
       })
         .onClick(() => {
@@ -2322,7 +2556,7 @@ struct Index {
 
       if (item.url.trim().length > 0) {
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor(['#1F2937']),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([$r('sys.color.font_primary')]),
           content: this.t('更新', 'Update'),
         })
           .onClick(() => {
@@ -2349,25 +2583,30 @@ struct Index {
           Text(this.t('链接导入', 'Import URL'))
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
-          Button(this.t('取消', 'Cancel'))
-            .height(32)
-            .backgroundColor('#E5E7EB')
-            .fontColor('#1F2937')
-            .onClick(() => {
-              this.showProfileSheet = false;
-            })
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(16)
+              .fontColor([$r('sys.color.font_primary')])
+          }
+          .width(34)
+          .height(34)
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .onClick(() => {
+            this.showProfileSheet = false;
+          })
         }
         .width('100%')
 
         TextInput({ placeholder: this.t('配置名称（可选）', 'Profile name (optional)'), text: this.subNameInput })
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .borderRadius(12)
           .onChange((val: string) => {
             this.subNameInput = val;
           })
         TextInput({ placeholder: 'https://example.com/clash.yaml', text: this.subUrlInput })
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .borderRadius(12)
           .onChange((val: string) => {
             this.subUrlInput = val;
@@ -2375,7 +2614,7 @@ struct Index {
         Button(this.importingSub ? this.t('正在导入...', 'Importing...') : this.t('导入配置', 'Import'))
           .enabled(!this.importingSub && this.subUrlInput.trim().length > 0)
           .width('100%')
-          .backgroundColor('#0A59F7')
+          .backgroundColor(this.accentColor())
           .onClick(() => {
             this.importSubscription();
           })
@@ -2388,26 +2627,31 @@ struct Index {
           Text(this.t('编辑配置', 'Edit Profile'))
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
-          Button(this.t('取消', 'Cancel'))
-            .height(32)
-            .backgroundColor('#E5E7EB')
-            .fontColor('#1F2937')
-            .onClick(() => {
-              this.showProfileSheet = false;
-            })
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(16)
+              .fontColor([$r('sys.color.font_primary')])
+          }
+          .width(34)
+          .height(34)
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .onClick(() => {
+            this.showProfileSheet = false;
+          })
         }
         .width('100%')
 
         TextInput({ placeholder: this.t('配置名称', 'Profile name'), text: this.editProfileName })
-          .backgroundColor('#F4F6FA')
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
           .borderRadius(12)
           .onChange((val: string) => {
             this.editProfileName = val;
           })
         if (this.editProfileUrl.length > 0) {
           TextInput({ placeholder: this.t('订阅链接', 'Subscription URL'), text: this.editProfileUrl })
-            .backgroundColor('#F4F6FA')
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
             .borderRadius(12)
             .onChange((val: string) => {
               this.editProfileUrl = val;
@@ -2415,7 +2659,7 @@ struct Index {
         }
         Button(this.t('保存', 'Save'))
           .width('100%')
-          .backgroundColor('#0A59F7')
+          .backgroundColor(this.accentColor())
           .onClick(() => {
             this.saveEditedProfile();
           })
@@ -2433,18 +2677,18 @@ struct Index {
         Text(this.t('配置', 'Profile'))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
+          .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
 
         // 1. Refresh all subscriptions
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.arrow_clockwise'))
             .fontSize(18)
-            .fontColor([this.updatingAllProfiles ? '#0A59F7' : '#1F2937'])
+            .fontColor([this.updatingAllProfiles ? this.accentColor() : $r('sys.color.font_primary')])
         }
         .width(36)
         .height(36)
-        .backgroundColor(this.updatingAllProfiles ? '#EBF2FF' : '#F4F6FA')
+        .backgroundColor(this.updatingAllProfiles ? this.accentTint() : $r('sys.color.comp_background_primary'))
         .enabled(!this.updatingAllProfiles)
         .onClick(() => {
           this.updateAllProfiles();
@@ -2454,11 +2698,11 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus'))
             .fontSize(18)
-            .fontColor([this.showProfileAddPopup ? '#0A59F7' : '#1F2937'])
+            .fontColor([this.showProfileAddPopup ? this.accentColor() : $r('sys.color.font_primary')])
         }
         .width(36)
         .height(36)
-        .backgroundColor(this.showProfileAddPopup ? '#EBF2FF' : '#F4F6FA')
+        .backgroundColor(this.showProfileAddPopup ? this.accentTint() : $r('sys.color.comp_background_primary'))
         .onClick(() => {
           if (!this.showProfileAddPopup) {
             this.profileAddPopupMode = 'menu';
@@ -2490,12 +2734,14 @@ struct Index {
                 Text(item.name)
                   .fontSize(15)
                   .fontWeight(this.activeProfileId === item.id ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.activeProfileId === item.id ? '#0A59F7' : '#111827')
+                  .fontColor(this.activeProfileId === item.id
+                    ? this.accentColor()
+                    : $r('sys.color.font_primary'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 Text(formatProfileUsage(item))
                   .fontSize(12)
-                  .fontColor('#6B7280')
+                  .fontColor($r('sys.color.font_secondary'))
                   .maxLines(1)
               }
               .alignItems(HorizontalAlign.Start)
@@ -2505,11 +2751,11 @@ struct Index {
                 if (this.activeProfileId === item.id) {
                   SymbolGlyph($r('sys.symbol.checkmark'))
                     .fontSize(16)
-                    .fontColor(['#0A59F7'])
+                    .fontColor([this.accentColor()])
                 }
                 Text(formatRelativeTime(item.updatedAt, this.appLanguage === 'zh'))
                   .fontSize(12)
-                  .fontColor('#6B7280')
+                  .fontColor($r('sys.color.font_secondary'))
               }
               .alignItems(VerticalAlign.Center)
             }
@@ -2518,14 +2764,18 @@ struct Index {
             .borderRadius(16)
             .border({
               width: this.activeProfileId === item.id ? 1.5 : 0,
-              color: '#0A59F7',
+              color: this.accentColor(),
             })
             .stateStyles({
               normal: {
-                .backgroundColor(this.activeProfileId === item.id ? '#EBF2FF' : '#F4F6FA')
+                .backgroundColor(this.activeProfileId === item.id
+                  ? this.accentTint()
+                  : $r('sys.color.comp_background_primary'))
               },
               pressed: {
-                .backgroundColor(this.activeProfileId === item.id ? '#D6E4FF' : '#E5E7EB')
+                .backgroundColor(this.activeProfileId === item.id
+                  ? this.accentPressedTint()
+                  : $r('sys.color.comp_background_tertiary'))
               },
             })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -2553,94 +2803,62 @@ struct Index {
   }
 
   @Builder
-  SettingsSubHeader(zh: string, en: string) {
-    Row({ space: 10 }) {
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.chevron_left'))
-          .fontSize(18)
-          .fontColor(['#1F2937'])
-      }
-      .width(36)
-      .height(36)
-      .backgroundColor('#F4F6FA')
-      .onClick(() => {
-        this.settingsSubPage = '';
-      })
-
-      Text(this.appLanguage === 'zh' ? zh : en)
-        .fontSize(20)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#111827')
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ left: 16, right: 16, top: 14, bottom: 8 })
-  }
-
-  @Builder
   SettingsLanguageSubPage() {
     Column({ space: 10 }) {
-      this.SettingsSubHeader('语言', 'Language')
-
-      Column({ space: 10 }) {
+      Column() {
         Row() {
           Text('简体中文')
             .fontSize(15)
             .fontWeight(this.appLanguage === 'zh' ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(this.appLanguage === 'zh' ? '#0A59F7' : '#111827')
+            .fontColor(this.appLanguage === 'zh' ? this.accentColor() : $r('sys.color.font_primary'))
             .layoutWeight(1)
           if (this.appLanguage === 'zh') {
             SymbolGlyph($r('sys.symbol.checkmark'))
               .fontSize(16)
-              .fontColor(['#0A59F7'])
+              .fontColor([this.accentColor()])
           }
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(16)
-        .border({
-          width: this.appLanguage === 'zh' ? 1.5 : 0,
-          color: '#0A59F7',
-        })
+        .padding({ left: 16, right: 16, top: 15, bottom: 15 })
         .stateStyles({
-          normal: { .backgroundColor(this.appLanguage === 'zh' ? '#EBF2FF' : '#F4F6FA') },
-          pressed: { .backgroundColor(this.appLanguage === 'zh' ? '#D6E4FF' : '#E5E7EB') },
+          normal: { .backgroundColor(Color.Transparent) },
+          pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
         })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
         .onClick(() => {
           this.setAppLanguage('zh');
         })
+
+        Divider()
+          .strokeWidth('1px')
+          .color($r('sys.color.comp_divider'))
+          .margin({ left: 16, right: 16 })
 
         Row() {
           Text('English')
             .fontSize(15)
             .fontWeight(this.appLanguage === 'en' ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(this.appLanguage === 'en' ? '#0A59F7' : '#111827')
+            .fontColor(this.appLanguage === 'en' ? this.accentColor() : $r('sys.color.font_primary'))
             .layoutWeight(1)
           if (this.appLanguage === 'en') {
             SymbolGlyph($r('sys.symbol.checkmark'))
               .fontSize(16)
-              .fontColor(['#0A59F7'])
+              .fontColor([this.accentColor()])
           }
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(16)
-        .border({
-          width: this.appLanguage === 'en' ? 1.5 : 0,
-          color: '#0A59F7',
-        })
+        .padding({ left: 16, right: 16, top: 15, bottom: 15 })
         .stateStyles({
-          normal: { .backgroundColor(this.appLanguage === 'en' ? '#EBF2FF' : '#F4F6FA') },
-          pressed: { .backgroundColor(this.appLanguage === 'en' ? '#D6E4FF' : '#E5E7EB') },
+          normal: { .backgroundColor(Color.Transparent) },
+          pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
         })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
         .onClick(() => {
           this.setAppLanguage('en');
         })
       }
-      .padding({ left: 16, right: 16 })
-      .width('100%')
+      .margin({ left: 16, right: 16, top: 8 })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .borderRadius(20)
+      .clip(true)
     }
     .width('100%')
     .height('100%')
@@ -2648,40 +2866,158 @@ struct Index {
 
   @Builder
   SettingsAppearanceSubPage() {
-    Column({ space: 10 }) {
-      this.SettingsSubHeader('外观', 'Appearance')
+    Scroll() {
+      Column({ space: 14 }) {
+        // Section 1: Color Mode (System / Light / Dark)
+        Column({ space: 6 }) {
+          Text(this.t('深色模式', 'Color Mode'))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_secondary'))
+            .padding({ left: 20, right: 16 })
+            .width('100%')
 
-      Column({ space: 8 }) {
-        Text(this.t('外观设置暂未开放，后续补充主题与配色选项。', 'Appearance settings will be added in a future update.'))
-          .fontSize(14)
-          .fontColor('#6B7280')
+          Column() {
+            ForEach(['system', 'light', 'dark'], (mode: string, idx: number) => {
+              if (idx > 0) {
+                Divider()
+                  .strokeWidth('1px')
+                  .color($r('sys.color.comp_divider'))
+                  .margin({ left: 16, right: 16 })
+              }
+              Row() {
+                Text(this.colorModeLabel(mode))
+                  .fontSize(15)
+                  .fontWeight(this.appColorMode === mode ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.appColorMode === mode ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                if (this.appColorMode === mode) {
+                  SymbolGlyph($r('sys.symbol.checkmark'))
+                    .fontSize(16)
+                    .fontColor([this.accentColor()])
+                }
+              }
+              .width('100%')
+              .padding({ left: 16, right: 16, top: 15, bottom: 15 })
+              .stateStyles({
+                normal: { .backgroundColor(Color.Transparent) },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.setAppColorMode(mode);
+              })
+            }, (mode: string) => `${mode}_${this.appColorMode === mode}_${this.appLanguage}_${this.appThemeColor}`)
+          }
+          .margin({ left: 16, right: 16 })
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .borderRadius(20)
+          .clip(true)
+        }
+        .width('100%')
+
+        // Section 2: Theme Color (System Default + Classic Presets)
+        Column({ space: 6 }) {
+          Text(this.t('主题色', 'Theme Color'))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_secondary'))
+            .padding({ left: 20, right: 16 })
+            .width('100%')
+
+          Column() {
+            ForEach(THEME_COLOR_PRESETS, (preset: ThemeColorPreset, idx: number) => {
+              if (idx > 0) {
+                Divider()
+                  .strokeWidth('1px')
+                  .color($r('sys.color.comp_divider'))
+                  .margin({ left: 48, right: 16 })
+              }
+              Row({ space: 12 }) {
+                Column()
+                  .width(20)
+                  .height(20)
+                  .borderRadius(10)
+                  .backgroundColor(preset.hex.length > 0 ? preset.hex : $r('sys.color.font_emphasize'))
+                  .border({
+                    width: this.appThemeColor === preset.id ? 2 : 0,
+                    color: $r('sys.color.comp_background_primary'),
+                  })
+                Text(this.t(preset.nameZh, preset.nameEn))
+                  .fontSize(15)
+                  .fontWeight(this.appThemeColor === preset.id ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.appThemeColor === preset.id ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                if (this.appThemeColor === preset.id) {
+                  SymbolGlyph($r('sys.symbol.checkmark'))
+                    .fontSize(16)
+                    .fontColor([this.accentColor()])
+                }
+              }
+              .width('100%')
+              .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              .stateStyles({
+                normal: { .backgroundColor(Color.Transparent) },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.setAppThemeColor(preset.id);
+              })
+            }, (preset: ThemeColorPreset) => `${preset.id}_${this.appThemeColor === preset.id}_${this.appLanguage}`)
+          }
+          .margin({ left: 16, right: 16 })
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .borderRadius(20)
+          .clip(true)
+        }
+        .width('100%')
       }
+      .padding({ top: 8, bottom: 88 })
       .width('100%')
-      .padding(20)
-      .margin({ left: 16, right: 16 })
-      .backgroundColor('#F4F6FA')
-      .borderRadius(16)
-      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .height('100%')
+    .align(Alignment.Top)
   }
 
   @Builder
-  SettingsBackgroundSubPage() {
+  SettingsGeneralSubPage() {
     Column({ space: 10 }) {
-      this.SettingsSubHeader('后台运行', 'Background Running')
+      Column() {
+        Row() {
+          Column({ space: 4 }) {
+            Text(this.t('自动启动 VPN', 'Auto-start VPN'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Text(this.t('打开应用时自动启动 VPN 连接', 'Automatically start VPN on app launch'))
+              .fontSize(12)
+              .fontColor($r('sys.color.font_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
-      Column({ space: 12 }) {
+          Toggle({ type: ToggleType.Switch, isOn: this.autoStartVpn })
+            .onChange((isOn: boolean) => {
+              this.setAutoStartVpn(isOn);
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+        Divider()
+          .strokeWidth('1px')
+          .color($r('sys.color.comp_divider'))
+          .margin({ left: 16, right: 16 })
+
         Row() {
           Column({ space: 4 }) {
             Text(this.t('后台长时保活', 'Background Keep-Alive'))
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#111827')
+              .fontColor($r('sys.color.font_primary'))
             Text(this.t('启用 DATA_TRANSFER 长时任务以减少系统后台查杀', 'Keep app alive via DATA_TRANSFER continuous task'))
               .fontSize(12)
-              .fontColor('#6B7280')
+              .fontColor($r('sys.color.font_secondary'))
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -2692,19 +3028,22 @@ struct Index {
             })
         }
         .width('100%')
-        .padding(16)
-        .backgroundColor('#F4F6FA')
-        .borderRadius(16)
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+        Divider()
+          .strokeWidth('1px')
+          .color($r('sys.color.comp_divider'))
+          .margin({ left: 16, right: 16 })
 
         Row() {
           Column({ space: 4 }) {
             Text(this.t('自动开启后台保活', 'Auto-start Keep-Alive'))
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#111827')
+              .fontColor($r('sys.color.font_primary'))
             Text(this.t('启动应用时自动开启后台长时保活任务', 'Automatically start background keep-alive on app launch'))
               .fontSize(12)
-              .fontColor('#6B7280')
+              .fontColor($r('sys.color.font_secondary'))
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -2715,12 +3054,12 @@ struct Index {
             })
         }
         .width('100%')
-        .padding(16)
-        .backgroundColor('#F4F6FA')
-        .borderRadius(16)
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
       }
-      .padding({ left: 16, right: 16 })
-      .width('100%')
+      .margin({ left: 16, right: 16, top: 8 })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .borderRadius(20)
+      .clip(true)
     }
     .width('100%')
     .height('100%')
@@ -2729,43 +3068,13 @@ struct Index {
   @Builder
   SettingsLogsSubPage() {
     Column({ space: 8 }) {
-      Row({ space: 10 }) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(18)
-            .fontColor(['#1F2937'])
-        }
-        .width(36)
-        .height(36)
-        .backgroundColor('#F4F6FA')
-        .onClick(() => {
-          this.settingsSubPage = '';
-        })
-
-        Text(this.t('日志', 'Logs'))
-          .fontSize(20)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#111827')
-          .layoutWeight(1)
-
-        Button(this.t('清空', 'Clear'))
-          .height(32)
-          .fontSize(13)
-          .backgroundColor('#F4F6FA')
-          .fontColor('#1F2937')
-          .onClick(() => {
-            this.logs = [];
-          })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 4 })
-
       List({ space: 4 }) {
         ForEach(this.logs, (line: string, idx: number) => {
           ListItem() {
             Text(line)
               .fontSize(12)
               .fontFamily('monospace')
+              .fontColor($r('sys.color.font_primary'))
               .width('100%')
           }
         }, (line: string, idx: number) => `${idx}_${line}`)
@@ -2773,31 +3082,109 @@ struct Index {
       .layoutWeight(1)
       .width('100%')
       .padding(12)
-      .margin({ left: 16, right: 16, bottom: 16 })
-      .backgroundColor('#F4F6FA')
-      .borderRadius(14)
+      .margin({ left: 16, right: 16, top: 8, bottom: 88 })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .borderRadius(16)
     }
     .width('100%')
     .height('100%')
   }
 
   @Builder
+  SettingsNavDestination(name: string) {
+    if (name === 'language') {
+      NavDestination() {
+        this.SettingsLanguageSubPage()
+      }
+      .title(this.appLanguage === 'zh' ? '语言' : 'Language')
+      .hideBackButton(this.isSettingsSplit)
+      .backgroundColor($r('sys.color.background_secondary'))
+      .onShown(() => {
+        this.activeSettingsRoute = 'language';
+      })
+      .onBackPressed(() => {
+        if (!this.isSettingsSplit) {
+          this.settingsPathStack.pop(true);
+          this.activeSettingsRoute = '';
+          return true;
+        }
+        return false;
+      })
+    } else if (name === 'general') {
+      NavDestination() {
+        this.SettingsGeneralSubPage()
+      }
+      .title(this.appLanguage === 'zh' ? '通用' : 'General')
+      .hideBackButton(this.isSettingsSplit)
+      .backgroundColor($r('sys.color.background_secondary'))
+      .onShown(() => {
+        this.activeSettingsRoute = 'general';
+      })
+      .onBackPressed(() => {
+        if (!this.isSettingsSplit) {
+          this.settingsPathStack.pop(true);
+          this.activeSettingsRoute = '';
+          return true;
+        }
+        return false;
+      })
+    } else if (name === 'appearance') {
+      NavDestination() {
+        this.SettingsAppearanceSubPage()
+      }
+      .title(this.appLanguage === 'zh' ? '外观' : 'Appearance')
+      .hideBackButton(this.isSettingsSplit)
+      .backgroundColor($r('sys.color.background_secondary'))
+      .onShown(() => {
+        this.activeSettingsRoute = 'appearance';
+      })
+      .onBackPressed(() => {
+        if (!this.isSettingsSplit) {
+          this.settingsPathStack.pop(true);
+          this.activeSettingsRoute = '';
+          return true;
+        }
+        return false;
+      })
+    } else if (name === 'logs') {
+      NavDestination() {
+        this.SettingsLogsSubPage()
+      }
+      .title(this.appLanguage === 'zh' ? '日志' : 'Logs')
+      .hideBackButton(this.isSettingsSplit)
+      .backgroundColor($r('sys.color.background_secondary'))
+      .menus([
+        {
+          value: this.appLanguage === 'zh' ? '清空' : 'Clear',
+          symbolIcon: new SymbolGlyphModifier($r('sys.symbol.trash')),
+          action: () => {
+            this.logs = [];
+          },
+        },
+      ])
+      .onShown(() => {
+        this.activeSettingsRoute = 'logs';
+      })
+      .onBackPressed(() => {
+        if (!this.isSettingsSplit) {
+          this.settingsPathStack.pop(true);
+          this.activeSettingsRoute = '';
+          return true;
+        }
+        return false;
+      })
+    }
+  }
+
+  @Builder
   SettingsTab() {
-    if (this.settingsSubPage === 'language') {
-      this.SettingsLanguageSubPage()
-    } else if (this.settingsSubPage === 'appearance') {
-      this.SettingsAppearanceSubPage()
-    } else if (this.settingsSubPage === 'background') {
-      this.SettingsBackgroundSubPage()
-    } else if (this.settingsSubPage === 'logs') {
-      this.SettingsLogsSubPage()
-    } else {
+    Navigation(this.settingsPathStack) {
       Column({ space: 10 }) {
         Row() {
           Text(this.t('设置', 'Settings'))
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#111827')
+            .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
           // Match the 36vp circular icon buttons on Dashboard/Proxies/Profile for pixel-exact baseline alignment.
           Column()
@@ -2809,134 +3196,147 @@ struct Index {
         .padding({ left: 16, right: 16, top: 14, bottom: 2 })
 
         Scroll() {
-          Column({ space: 10 }) {
-            // 1. Language
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.translate'))
-                .fontSize(20)
-                .fontColor(['#0A59F7'])
-              Column({ space: 2 }) {
+          Column() {
+            Column() {
+              // 1. Language
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.translate'))
+                  .fontSize(20)
+                  .fontColor([this.accentColor()])
                 Text(this.t('语言', 'Language'))
                   .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#111827')
-                Text(this.appLanguage === 'zh' ? '简体中文' : 'English')
-                  .fontSize(12)
-                  .fontColor('#6B7280')
+                  .fontWeight(this.isSettingsSplit && this.activeSettingsRoute === 'language'
+                    ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.isSettingsSplit && this.activeSettingsRoute === 'language'
+                    ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(16)
+                  .fontColor([$r('sys.color.font_secondary')])
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(16)
-                .fontColor(['#9CA3AF'])
-            }
-            .width('100%')
-            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(16)
-            .stateStyles({
-              normal: { .backgroundColor('#F4F6FA') },
-              pressed: { .backgroundColor('#E5E7EB') },
-            })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-            .onClick(() => {
-              this.settingsSubPage = 'language';
-            })
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+              .stateStyles({
+                normal: {
+                  .backgroundColor(this.isSettingsSplit && this.activeSettingsRoute === 'language'
+                    ? this.accentTint() : Color.Transparent)
+                },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.openSettingsRoute('language');
+              })
 
-            // 2. Appearance
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.paintpalette'))
-                .fontSize(20)
-                .fontColor(['#0A59F7'])
-              Column({ space: 2 }) {
+              Divider()
+                .strokeWidth('1px')
+                .color($r('sys.color.comp_divider'))
+                .margin({ left: 48, right: 16 })
+
+              // 2. General
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
+                  .fontSize(20)
+                  .fontColor([this.accentColor()])
+                Text(this.t('通用', 'General'))
+                  .fontSize(15)
+                  .fontWeight(this.isSettingsSplit && this.activeSettingsRoute === 'general'
+                    ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.isSettingsSplit && this.activeSettingsRoute === 'general'
+                    ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(16)
+                  .fontColor([$r('sys.color.font_secondary')])
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+              .stateStyles({
+                normal: {
+                  .backgroundColor(this.isSettingsSplit && this.activeSettingsRoute === 'general'
+                    ? this.accentTint() : Color.Transparent)
+                },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.openSettingsRoute('general');
+              })
+
+              Divider()
+                .strokeWidth('1px')
+                .color($r('sys.color.comp_divider'))
+                .margin({ left: 48, right: 16 })
+
+              // 3. Appearance
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.paintpalette'))
+                  .fontSize(20)
+                  .fontColor([this.accentColor()])
                 Text(this.t('外观', 'Appearance'))
                   .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#111827')
-                Text(this.t('主题与界面样式', 'Theme & display style'))
-                  .fontSize(12)
-                  .fontColor('#6B7280')
+                  .fontWeight(this.isSettingsSplit && this.activeSettingsRoute === 'appearance'
+                    ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.isSettingsSplit && this.activeSettingsRoute === 'appearance'
+                    ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(16)
+                  .fontColor([$r('sys.color.font_secondary')])
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(16)
-                .fontColor(['#9CA3AF'])
-            }
-            .width('100%')
-            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(16)
-            .stateStyles({
-              normal: { .backgroundColor('#F4F6FA') },
-              pressed: { .backgroundColor('#E5E7EB') },
-            })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-            .onClick(() => {
-              this.settingsSubPage = 'appearance';
-            })
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+              .stateStyles({
+                normal: {
+                  .backgroundColor(this.isSettingsSplit && this.activeSettingsRoute === 'appearance'
+                    ? this.accentTint() : Color.Transparent)
+                },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.openSettingsRoute('appearance');
+              })
 
-            // 3. Background Running
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.bolt_shield'))
-                .fontSize(20)
-                .fontColor(['#0A59F7'])
-              Column({ space: 2 }) {
-                Text(this.t('后台运行', 'Background Running'))
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#111827')
-                Text(this.keepAliveOn ? this.t('已开启保活', 'Keep-Alive active') : this.t('未开启', 'Off'))
-                  .fontSize(12)
-                  .fontColor(this.keepAliveOn ? '#0A8A3C' : '#6B7280')
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(16)
-                .fontColor(['#9CA3AF'])
-            }
-            .width('100%')
-            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(16)
-            .stateStyles({
-              normal: { .backgroundColor('#F4F6FA') },
-              pressed: { .backgroundColor('#E5E7EB') },
-            })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-            .onClick(() => {
-              this.settingsSubPage = 'background';
-            })
+              Divider()
+                .strokeWidth('1px')
+                .color($r('sys.color.comp_divider'))
+                .margin({ left: 48, right: 16 })
 
-            // 4. Logs
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.doc_text'))
-                .fontSize(20)
-                .fontColor(['#0A59F7'])
-              Column({ space: 2 }) {
+              // 4. Logs
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.doc_text'))
+                  .fontSize(20)
+                  .fontColor([this.accentColor()])
                 Text(this.t('日志', 'Logs'))
                   .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#111827')
-                Text(this.t(`已记录 ${this.logs.length} 条运行日志`, `${this.logs.length} runtime entries`))
-                  .fontSize(12)
-                  .fontColor('#6B7280')
+                  .fontWeight(this.isSettingsSplit && this.activeSettingsRoute === 'logs'
+                    ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.isSettingsSplit && this.activeSettingsRoute === 'logs'
+                    ? this.accentColor() : $r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(16)
+                  .fontColor([$r('sys.color.font_secondary')])
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(16)
-                .fontColor(['#9CA3AF'])
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+              .stateStyles({
+                normal: {
+                  .backgroundColor(this.isSettingsSplit && this.activeSettingsRoute === 'logs'
+                    ? this.accentTint() : Color.Transparent)
+                },
+                pressed: { .backgroundColor($r('sys.color.comp_background_tertiary')) },
+              })
+              .onClick(() => {
+                this.openSettingsRoute('logs');
+              })
             }
             .width('100%')
-            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(16)
-            .stateStyles({
-              normal: { .backgroundColor('#F4F6FA') },
-              pressed: { .backgroundColor('#E5E7EB') },
-            })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-            .onClick(() => {
-              this.settingsSubPage = 'logs';
-            })
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .borderRadius(20)
+            .clip(true)
           }
           .padding({ left: 16, right: 16, bottom: 88 })
         }
@@ -2947,75 +3347,91 @@ struct Index {
       .width('100%')
       .height('100%')
     }
+    .mode(NavigationMode.Auto)
+    .navBarWidth('38%')
+    .navBarWidthRange(['280vp', '400vp'])
+    .hideTitleBar(true)
+    .backgroundColor($r('sys.color.background_secondary'))
+    .navDestination(this.SettingsNavDestination)
+    .onNavigationModeChange((mode: NavigationMode) => {
+      const split = (mode === NavigationMode.Split);
+      this.isSettingsSplit = split;
+      if (split && this.settingsPathStack.size() === 0) {
+        this.settingsPathStack.pushPathByName('language', null, false);
+        this.activeSettingsRoute = 'language';
+      }
+    })
+    .width('100%')
+    .height('100%')
   }
 
   private makeTabBarStyle(normalIcon: Resource, selectedIcon: Resource, title: string): BottomTabBarStyle {
     const symbol: TabBarSymbol = {
-      normal: new SymbolGlyphModifier(normalIcon).fontColor(['#4B5563']).fontSize(22),
-      selected: new SymbolGlyphModifier(selectedIcon).fontColor(['#0A59F7']).fontSize(22),
+      normal: new SymbolGlyphModifier(normalIcon).fontColor([$r('sys.color.font_secondary')]).fontSize(22),
+      selected: new SymbolGlyphModifier(selectedIcon).fontColor([this.accentColor()]).fontSize(22),
     };
     return BottomTabBarStyle.of(symbol, title)
       .labelStyle({
-        selectedColor: '#0A59F7',
-        unselectedColor: '#4B5563',
+        selectedColor: this.accentColor(),
+        unselectedColor: $r('sys.color.font_secondary'),
         font: { size: 10, weight: FontWeight.Medium },
       });
   }
 
   build() {
-    HdsTabs({ barPosition: BarPosition.End, index: this.currentTab }) {
-      TabContent() {
-        this.DashboardTab()
-      }
-      .tabBar(this.makeTabBarStyle(
-        $r('sys.symbol.house'),
-        $r('sys.symbol.house_fill'),
-        this.t('仪表盘', 'Dashboard'),
-      ))
+    WithTheme({ theme: this.buildCustomTheme() }) {
+      HdsTabs({ barPosition: BarPosition.End, index: this.currentTab }) {
+        TabContent() {
+          this.DashboardTab()
+        }
+        .tabBar(this.makeTabBarStyle(
+          $r('sys.symbol.house'),
+          $r('sys.symbol.house_fill'),
+          this.t('仪表盘', 'Dashboard'),
+        ))
 
-      TabContent() {
-        this.ProxiesTab()
-      }
-      .tabBar(this.makeTabBarStyle(
-        $r('sys.symbol.paperplane'),
-        $r('sys.symbol.paperplane_fill'),
-        this.t('代理', 'Proxies'),
-      ))
+        TabContent() {
+          this.ProxiesTab()
+        }
+        .tabBar(this.makeTabBarStyle(
+          $r('sys.symbol.paperplane'),
+          $r('sys.symbol.paperplane_fill'),
+          this.t('代理', 'Proxies'),
+        ))
 
-      TabContent() {
-        this.ProfilesTab()
-      }
-      .tabBar(this.makeTabBarStyle(
-        $r('sys.symbol.doc_plaintext'),
-        $r('sys.symbol.doc_plaintext_fill'),
-        this.t('配置', 'Profile'),
-      ))
+        TabContent() {
+          this.ProfilesTab()
+        }
+        .tabBar(this.makeTabBarStyle(
+          $r('sys.symbol.doc_plaintext'),
+          $r('sys.symbol.doc_plaintext_fill'),
+          this.t('配置', 'Profile'),
+        ))
 
-      TabContent() {
-        this.SettingsTab()
+        TabContent() {
+          this.SettingsTab()
+        }
+        .tabBar(this.makeTabBarStyle(
+          $r('sys.symbol.gearshape'),
+          $r('sys.symbol.gearshape_fill'),
+          this.t('设置', 'Settings'),
+        ))
       }
-      .tabBar(this.makeTabBarStyle(
-        $r('sys.symbol.gearshape'),
-        $r('sys.symbol.gearshape_fill'),
-        this.t('设置', 'Settings'),
-      ))
+      .backgroundColor($r('sys.color.background_secondary'))
+      .barOverlap(true)
+      .barFloatingStyle(deviceInfo.sdkApiVersion >= 23 ? {
+        barWidth: {
+          smallWidth: 268,
+          mediumWidth: 288,
+          largeWidth: 308,
+        },
+        barBottomMargin: 14,
+      } : undefined)
+      .onChange((index: number) => {
+        this.currentTab = index;
+      })
+      .width('100%')
+      .height('100%')
     }
-    .barOverlap(true)
-    .barFloatingStyle(deviceInfo.sdkApiVersion >= 23 ? {
-      barWidth: {
-        smallWidth: 268,
-        mediumWidth: 288,
-        largeWidth: 308,
-      },
-      barBottomMargin: 14,
-    } : undefined)
-    .onChange((index: number) => {
-      this.currentTab = index;
-      if (index !== 3) {
-        this.settingsSubPage = '';
-      }
-    })
-    .width('100%')
-    .height('100%')
   }
 }
