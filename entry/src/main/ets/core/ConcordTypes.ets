@@ -25,6 +25,17 @@ export interface TrafficSample {
   totalDown: number;
 }
 
+export interface CoreConnectionStats {
+  open?: number;
+  udpFlows?: number;
+  natSlots?: number;
+}
+
+export interface CoreStatsResult {
+  rss?: number;
+  connections?: CoreConnectionStats;
+}
+
 export interface DelayTestResult {
   name: string;
   url: string;
@@ -37,6 +48,10 @@ export interface ProfileItem {
   url: string;
   filePath: string;
   updatedAt: number;
+  upload?: number;
+  download?: number;
+  total?: number;
+  expire?: number;
 }
 
 export interface VpnSessionInfo {
@@ -60,8 +75,16 @@ export interface RpcEnvelope {
   params?: object;
 }
 
+export interface OutboundIpResult {
+  url?: string;
+  body?: string;
+  delay?: number;
+  error?: string;
+}
+
 export interface WatchEventParams {
-  subscription?: string;
-  events?: object[];
-  snapshot?: object;
+  sub?: number;
+  data?: object[];
+  resync?: boolean;
+  dropped?: number;
 }

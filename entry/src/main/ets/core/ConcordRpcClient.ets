@@ -16,7 +16,7 @@ export class ConcordRpcClient {
   private ipcConnId: number = 0;
   private nextId: number = 1;
   private pending: Map<number, PendingCall> = new Map();
-  private watchHandlers: Map<string, (evJson: string) => void> = new Map();
+  private watchHandlers: Map<number, (evJson: string) => void> = new Map();
   private onDisconnectCb: (() => void) | undefined = undefined;
 
   isConnected(): boolean {
@@ -114,14 +114,14 @@ export class ConcordRpcClient {
     });
   }
 
-  async watch(method: string, paramsJson: string, onEvent: (eventJson: string) => void): Promise<string> {
+  async watch(method: string, paramsJson: string, onEvent: (eventJson: string) => void): Promise<number> {
     const resStr = await this.callRaw(method, paramsJson);
     const parsed = JSON.parse(resStr) as Record<string, Object>;
-    const subId = parsed['subscription'] !== undefined ? String(parsed['subscription']) : '';
-    if (subId.length > 0) {
+    const subId = parsed['sub'] !== undefined ? Number(parsed['sub']) : -1;
+    if (subId >= 0) {
       this.watchHandlers.set(subId, onEvent);
-      // Grant initial credit so core streams events.
-      this.sendCredit(subId, 16);
+      // Grant initial batch credit per concord_rpc protocol (`$/credit` takes `sub` and `n`).
+      this.sendCredit(subId, 4);
     }
     if (parsed['snapshot'] !== undefined) {
       onEvent(JSON.stringify(parsed['snapshot']));
@@ -129,8 +129,8 @@ export class ConcordRpcClient {
     return subId;
   }
 
-  private sendCredit(subscription: string, count: number): void {
-    const frame = `{"jsonrpc":"2.0","method":"$/credit","params":{"subscription":${JSON.stringify(subscription)},"credit":${count}}}`;
+  private sendCredit(sub: number, count: number): void {
+    const frame = `{"jsonrpc":"2.0","method":"$/credit","params":{"sub":${sub},"n":${count}}}`;
     this.sendRaw(frame);
   }
 
@@ -152,13 +152,13 @@ export class ConcordRpcClient {
 
       if (msg.method === '$/event' && msg.params !== undefined) {
         const evParams = msg.params as WatchEventParams;
-        const subId = evParams.subscription ?? '';
+        const subId = evParams.sub !== undefined ? evParams.sub : -1;
         const handler = this.watchHandlers.get(subId);
-        if (handler !== undefined && evParams.events !== undefined) {
-          for (let i = 0; i < evParams.events.length; i++) {
-            handler(JSON.stringify(evParams.events[i]));
+        if (handler !== undefined && evParams.data !== undefined) {
+          for (let i = 0; i < evParams.data.length; i++) {
+            handler(JSON.stringify(evParams.data[i]));
           }
-          this.sendCredit(subId, Math.max(1, evParams.events.length));
+          this.sendCredit(subId, 1);
         }
       }
     } catch (err) {
