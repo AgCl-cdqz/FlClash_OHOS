@@ -1,4 +1,5 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
@@ -105,12 +106,29 @@ function parseFilenameFromDisposition(disposition: string): string {
 }
 
 export function generateHexToken32(): string {
-  const chars = '0123456789abcdef';
-  let out = '';
-  for (let i = 0; i < 32; i++) {
-    out += chars.charAt(Math.floor(Math.random() * 16));
+  const hex = '0123456789abcdef';
+  if (canIUse('SystemCapability.Security.CryptoFramework.Rand')) {
+    try {
+      const rand = cryptoFramework.createRandom();
+      const blob = rand.generateRandomSync(16);
+      const bytes = blob.data;
+      let out = '';
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        out += hex.charAt((b >> 4) & 0x0F) + hex.charAt(b & 0x0F);
+      }
+      if (out.length === 32) {
+        return out;
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'CSPRNG fallback triggered: %{public}s', JSON.stringify(err));
+    }
   }
-  return out;
+  let fallback = '';
+  for (let i = 0; i < 32; i++) {
+    fallback += hex.charAt(Math.floor(Math.random() * 16));
+  }
+  return fallback;
 }
 
 export function ensureDir(dirPath: string): void {
@@ -156,12 +174,26 @@ export function readTextFile(filePath: string): string {
 export function readTextFromUri(uri: string): string {
   const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
   try {
-    const stat = fs.statSync(file.fd);
-    const size = stat.size > 0 ? stat.size : 1024 * 1024;
-    const buf = new ArrayBuffer(size);
-    const readLen = fs.readSync(file.fd, buf);
+    const chunkSize = 65536;
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    while (true) {
+      const buf = new ArrayBuffer(chunkSize);
+      const readLen = fs.readSync(file.fd, buf);
+      if (readLen <= 0) {
+        break;
+      }
+      chunks.push(new Uint8Array(buf, 0, readLen));
+      totalLen += readLen;
+    }
+    const combined = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      combined.set(chunks[i], offset);
+      offset += chunks[i].length;
+    }
     const decoder = util.TextDecoder.create('utf-8');
-    return decoder.decodeToString(new Uint8Array(buf, 0, readLen));
+    return decoder.decodeToString(combined);
   } finally {
     fs.closeSync(file);
   }

@@ -14,6 +14,7 @@ interface PendingCall {
 export class ConcordRpcClient {
   private localSessionId: string = '0';
   private ipcConnId: number = 0;
+  private connectSeq: number = 0;
   private nextId: number = 1;
   private pending: Map<number, PendingCall> = new Map();
   private watchHandlers: Map<number, (evJson: string) => void> = new Map();
@@ -35,16 +36,23 @@ export class ConcordRpcClient {
     return true;
   }
 
-  connectIpc(socketPath: string, tokenHex32: string, onDisconnect?: () => void): boolean {
+  connectIpc(socketPath: string, tokenHex32: string, onDisconnect?: () => void): Promise<boolean> {
     this.close();
+    const seq = ++this.connectSeq;
     this.onDisconnectCb = onDisconnect;
-    const cid = concord.connectIpc(
+    return concord.connectIpc(
       socketPath,
       tokenHex32,
       (frame: string) => {
+        if (seq !== this.connectSeq) {
+          return;
+        }
         this.handleFrame(frame);
       },
       () => {
+        if (seq !== this.connectSeq) {
+          return;
+        }
         hilog.info(DOMAIN, TAG, 'IPC disconnected');
         this.ipcConnId = 0;
         this.rejectAllPending('IPC disconnected');
@@ -53,15 +61,21 @@ export class ConcordRpcClient {
           this.onDisconnectCb();
         }
       },
-    );
-    if (cid <= 0) {
-      return false;
-    }
-    this.ipcConnId = cid;
-    return true;
+    ).then((cid: number): boolean => {
+      if (cid <= 0) {
+        return false;
+      }
+      if (seq !== this.connectSeq) {
+        concord.closeIpc(cid);
+        return false;
+      }
+      this.ipcConnId = cid;
+      return true;
+    });
   }
 
   close(): void {
+    this.connectSeq++;
     if (this.localSessionId !== '0') {
       concord.closeSession(this.localSessionId);
       this.localSessionId = '0';

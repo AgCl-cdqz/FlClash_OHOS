@@ -12,6 +12,6 @@ export const connectIpc: (
   tokenHex32: string,
   onFrame: (jsonMessage: string) => void,
   onClose: () => void
-) => number;
+) => Promise<number>;
 export const sendIpcFrame: (connId: number, jsonMessage: string) => boolean;
 export const closeIpc: (connId: number) => void;

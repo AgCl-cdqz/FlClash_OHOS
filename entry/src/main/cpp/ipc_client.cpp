@@ -259,26 +259,50 @@ struct IpcConn {
     int id = 0;
     int fd = -1;
     std::atomic<bool> closed{false};
+    std::atomic<bool> reader_started{false};
     std::mutex write_mu;
     napi_threadsafe_function on_frame_tsfn = nullptr;
     napi_threadsafe_function on_close_tsfn = nullptr;
     std::thread reader;
 
     ~IpcConn() {
-        CloseFd();
+        if (!reader_started.load()) {
+            std::lock_guard<std::mutex> wlk(write_mu);
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
         if (reader.joinable()) {
             reader.detach();
         }
     }
 
-    void CloseFd() {
+    // Signals shutdown without closing the fd while ReaderLoop/SendIpcFrame may still reference it.
+    // ReaderLoop exclusively performs ::close(fd) under write_mu after leaving recv().
+    void RequestClose() {
         bool expected = false;
         if (closed.compare_exchange_strong(expected, true)) {
-            if (fd >= 0) {
-                ::shutdown(fd, SHUT_RDWR);
-                ::close(fd);
-                fd = -1;
+            int cur_fd = fd;
+            if (cur_fd >= 0) {
+                ::shutdown(cur_fd, SHUT_RDWR);
             }
+            if (!reader_started.load()) {
+                std::lock_guard<std::mutex> wlk(write_mu);
+                if (fd >= 0) {
+                    ::close(fd);
+                    fd = -1;
+                }
+            }
+        }
+    }
+
+    void CloseFdFromReader() {
+        closed.store(true);
+        std::lock_guard<std::mutex> wlk(write_mu);
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
         }
     }
 };
@@ -336,7 +360,7 @@ void ReaderLoop(std::shared_ptr<IpcConn> conn) {
             break;
         }
     }
-    conn->CloseFd();
+    conn->CloseFdFromReader();
     {
         std::lock_guard<std::mutex> lk(g_conns_mu);
         g_conns.erase(conn->id);
@@ -352,6 +376,116 @@ void ReaderLoop(std::shared_ptr<IpcConn> conn) {
     }
 }
 
+struct ConnectAsyncData {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    napi_ref on_frame_ref = nullptr;
+    napi_ref on_close_ref = nullptr;
+    std::string path;
+    std::string token;
+    int fd = -1;
+    bool ok = false;
+};
+
+void ConnectExecute(napi_env /*env*/, void* raw) {
+    auto* data = static_cast<ConnectAsyncData*>(raw);
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        OH_LOG_ERROR(LOG_APP, "socket(AF_UNIX) failed errno=%{public}d", errno);
+        return;
+    }
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (data->path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return;
+    }
+    std::strncpy(addr.sun_path, data->path.c_str(), sizeof(addr.sun_path) - 1);
+
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        OH_LOG_WARN(LOG_APP, "connect(%{public}s) failed errno=%{public}d", data->path.c_str(), errno);
+        ::close(fd);
+        return;
+    }
+
+    if (!PerformHandshake(fd, data->token)) {
+        OH_LOG_ERROR(LOG_APP, "concord-ipc/1 handshake failed for %{public}s", data->path.c_str());
+        ::close(fd);
+        return;
+    }
+
+    data->fd = fd;
+    data->ok = true;
+}
+
+void ConnectComplete(napi_env env, napi_status status, void* raw) {
+    auto* data = static_cast<ConnectAsyncData*>(raw);
+    napi_value on_frame_cb = nullptr;
+    napi_value on_close_cb = nullptr;
+    if (data->on_frame_ref != nullptr) {
+        napi_get_reference_value(env, data->on_frame_ref, &on_frame_cb);
+        napi_delete_reference(env, data->on_frame_ref);
+        data->on_frame_ref = nullptr;
+    }
+    if (data->on_close_ref != nullptr) {
+        napi_get_reference_value(env, data->on_close_ref, &on_close_cb);
+        napi_delete_reference(env, data->on_close_ref);
+        data->on_close_ref = nullptr;
+    }
+
+    int32_t result_id = 0;
+    if (status == napi_ok && data->ok && data->fd >= 0 && on_frame_cb != nullptr && on_close_cb != nullptr) {
+        auto conn = std::make_shared<IpcConn>();
+        conn->id = g_next_id.fetch_add(1);
+        conn->fd = data->fd;
+        data->fd = -1;
+
+        napi_value frame_name = nullptr;
+        napi_value close_name = nullptr;
+        napi_create_string_utf8(env, "concord_ipc_frame", NAPI_AUTO_LENGTH, &frame_name);
+        napi_create_string_utf8(env, "concord_ipc_close", NAPI_AUTO_LENGTH, &close_name);
+
+        if (napi_create_threadsafe_function(env, on_frame_cb, nullptr, frame_name, 0, 1, nullptr, nullptr, nullptr,
+                                            CallJsFrame, &conn->on_frame_tsfn) == napi_ok &&
+            napi_create_threadsafe_function(env, on_close_cb, nullptr, close_name, 0, 1, nullptr, nullptr, nullptr,
+                                            CallJsClose, &conn->on_close_tsfn) == napi_ok) {
+            {
+                std::lock_guard<std::mutex> lk(g_conns_mu);
+                g_conns[conn->id] = conn;
+            }
+            conn->reader_started.store(true);
+            conn->reader = std::thread(ReaderLoop, conn);
+            result_id = conn->id;
+            OH_LOG_INFO(LOG_APP, "ConnectIpc OK id=%{public}d path=%{public}s", conn->id, data->path.c_str());
+        } else {
+            if (conn->on_frame_tsfn) {
+                napi_release_threadsafe_function(conn->on_frame_tsfn, napi_tsfn_release);
+                conn->on_frame_tsfn = nullptr;
+            }
+            if (conn->on_close_tsfn) {
+                napi_release_threadsafe_function(conn->on_close_tsfn, napi_tsfn_release);
+                conn->on_close_tsfn = nullptr;
+            }
+            conn->RequestClose();
+        }
+    }
+
+    if (data->fd >= 0) {
+        ::close(data->fd);
+        data->fd = -1;
+    }
+
+    napi_value out = nullptr;
+    napi_create_int32(env, result_id, &out);
+    napi_resolve_deferred(env, data->deferred, out);
+    if (data->work != nullptr) {
+        napi_delete_async_work(env, data->work);
+        data->work = nullptr;
+    }
+    delete data;
+}
+
 } // namespace
 
 napi_value ConnectIpc(napi_env env, napi_callback_info info) {
@@ -359,73 +493,54 @@ napi_value ConnectIpc(napi_env env, napi_callback_info info) {
     napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
-    napi_value fail = nullptr;
-    napi_create_int32(env, 0, &fail);
-    if (argc < 4) return fail;
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
+        return nullptr;
+    }
+
+    auto resolve_zero = [&]() -> napi_value {
+        napi_value zero = nullptr;
+        napi_create_int32(env, 0, &zero);
+        napi_resolve_deferred(env, deferred, zero);
+        return promise;
+    };
+
+    if (argc < 4) return resolve_zero();
 
     std::string path = GetStr(env, args[0]);
     std::string token = GetStr(env, args[1]);
     if (path.empty() || token.size() != 32) {
         OH_LOG_ERROR(LOG_APP, "ConnectIpc invalid args (path_len=%{public}zu, token_len=%{public}zu)",
                      path.size(), token.size());
-        return fail;
+        return resolve_zero();
     }
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        OH_LOG_ERROR(LOG_APP, "socket(AF_UNIX) failed errno=%{public}d", errno);
-        return fail;
+    auto* data = new ConnectAsyncData();
+    data->deferred = deferred;
+    data->path = std::move(path);
+    data->token = std::move(token);
+
+    if (napi_create_reference(env, args[2], 1, &data->on_frame_ref) != napi_ok ||
+        napi_create_reference(env, args[3], 1, &data->on_close_ref) != napi_ok) {
+        if (data->on_frame_ref) napi_delete_reference(env, data->on_frame_ref);
+        if (data->on_close_ref) napi_delete_reference(env, data->on_close_ref);
+        delete data;
+        return resolve_zero();
     }
 
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (path.size() >= sizeof(addr.sun_path)) {
-        ::close(fd);
-        return fail;
-    }
-    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        OH_LOG_WARN(LOG_APP, "connect(%{public}s) failed errno=%{public}d", path.c_str(), errno);
-        ::close(fd);
-        return fail;
+    napi_value work_name = nullptr;
+    napi_create_string_utf8(env, "concord_ipc_connect", NAPI_AUTO_LENGTH, &work_name);
+    if (napi_create_async_work(env, nullptr, work_name, ConnectExecute, ConnectComplete, data, &data->work) != napi_ok ||
+        napi_queue_async_work(env, data->work) != napi_ok) {
+        if (data->work) napi_delete_async_work(env, data->work);
+        napi_delete_reference(env, data->on_frame_ref);
+        napi_delete_reference(env, data->on_close_ref);
+        delete data;
+        return resolve_zero();
     }
 
-    if (!PerformHandshake(fd, token)) {
-        OH_LOG_ERROR(LOG_APP, "concord-ipc/1 handshake failed for %{public}s", path.c_str());
-        ::close(fd);
-        return fail;
-    }
-
-    auto conn = std::make_shared<IpcConn>();
-    conn->id = g_next_id.fetch_add(1);
-    conn->fd = fd;
-
-    napi_value frame_name = nullptr;
-    napi_value close_name = nullptr;
-    napi_create_string_utf8(env, "concord_ipc_frame", NAPI_AUTO_LENGTH, &frame_name);
-    napi_create_string_utf8(env, "concord_ipc_close", NAPI_AUTO_LENGTH, &close_name);
-
-    if (napi_create_threadsafe_function(env, args[2], nullptr, frame_name, 0, 1, nullptr, nullptr, nullptr,
-                                        CallJsFrame, &conn->on_frame_tsfn) != napi_ok ||
-        napi_create_threadsafe_function(env, args[3], nullptr, close_name, 0, 1, nullptr, nullptr, nullptr,
-                                        CallJsClose, &conn->on_close_tsfn) != napi_ok) {
-        if (conn->on_frame_tsfn) napi_release_threadsafe_function(conn->on_frame_tsfn, napi_tsfn_release);
-        if (conn->on_close_tsfn) napi_release_threadsafe_function(conn->on_close_tsfn, napi_tsfn_release);
-        conn->CloseFd();
-        return fail;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_conns_mu);
-        g_conns[conn->id] = conn;
-    }
-    conn->reader = std::thread(ReaderLoop, conn);
-
-    OH_LOG_INFO(LOG_APP, "ConnectIpc OK id=%{public}d path=%{public}s", conn->id, path.c_str());
-    napi_value out = nullptr;
-    napi_create_int32(env, conn->id, &out);
-    return out;
+    return promise;
 }
 
 napi_value SendIpcFrame(napi_env env, napi_callback_info info) {
@@ -446,7 +561,7 @@ napi_value SendIpcFrame(napi_env env, napi_callback_info info) {
         }
         if (conn && !conn->closed.load()) {
             std::lock_guard<std::mutex> wlk(conn->write_mu);
-            if (conn->fd >= 0) {
+            if (!conn->closed.load() && conn->fd >= 0) {
                 ok = SendFramed(conn->fd, reinterpret_cast<const uint8_t*>(msg.data()),
                                 static_cast<uint32_t>(msg.size()));
             }
@@ -474,7 +589,7 @@ napi_value CloseIpc(napi_env env, napi_callback_info info) {
                 g_conns.erase(it);
             }
         }
-        if (conn) conn->CloseFd();
+        if (conn) conn->RequestClose();
     }
     napi_value out = nullptr;
     napi_get_undefined(env, &out);

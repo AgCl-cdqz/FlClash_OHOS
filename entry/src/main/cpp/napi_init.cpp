@@ -192,6 +192,9 @@ napi_value OpenSession(napi_env env, napi_callback_info info) {
     }
 
     uint64_t session = concord_open_callback(OnConcordDeliver, ctx, OnConcordRelease);
+    if (session == 0) {
+        OnConcordRelease(ctx);
+    }
     std::string sid = std::to_string(session);
     napi_value out = nullptr;
     napi_create_string_utf8(env, sid.c_str(), sid.size(), &out);

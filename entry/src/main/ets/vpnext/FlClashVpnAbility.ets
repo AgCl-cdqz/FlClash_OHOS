@@ -12,8 +12,12 @@ const TAG = 'FlClashVpnAbility';
 export default class FlClashVpnAbility extends VpnExtensionAbility {
   private vpnConnection: vpnExtension.VpnConnection | undefined = undefined;
   private rpc: ConcordRpcClient | undefined = undefined;
+  private netConn: connection.NetConnection | undefined = undefined;
+  private lastDnsKey: string = '';
+  private destroyed: boolean = false;
 
   onCreate(want: Want): void {
+    this.destroyed = false;
     hilog.info(DOMAIN, TAG, 'FlClashVpnAbility onCreate');
     this.startTunnel(want).catch((err: Error) => {
       hilog.error(DOMAIN, TAG, 'startTunnel failed: %{public}s', err.message);
@@ -22,24 +26,85 @@ export default class FlClashVpnAbility extends VpnExtensionAbility {
 
   private async collectSystemDns(): Promise<string[]> {
     try {
-      const netHandle = await connection.getDefaultNet();
-      if (netHandle.netId === 0) {
-        return ['223.5.5.5', '119.29.29.29'];
-      }
-      const props = await connection.getConnectionProperties(netHandle);
+      const nets = await connection.getAllNets();
       const servers: string[] = [];
-      if (props.dnses !== undefined) {
-        for (let i = 0; i < props.dnses.length; i++) {
-          const addr = props.dnses[i].address;
-          if (addr !== undefined && addr.length > 0 && addr.indexOf(':') < 0) {
-            servers.push(addr);
+      for (let i = 0; i < nets.length; i++) {
+        const net = nets[i];
+        if (net.netId === 0) {
+          continue;
+        }
+        try {
+          const props = await connection.getConnectionProperties(net);
+          if (props.interfaceName !== undefined && props.interfaceName.indexOf('vpn') >= 0) {
+            continue;
           }
+          if (props.dnses !== undefined) {
+            for (let j = 0; j < props.dnses.length; j++) {
+              const addr = props.dnses[j].address;
+              if (addr !== undefined && addr.length > 0 && addr.indexOf(':') < 0 &&
+                addr !== '172.19.0.2' && servers.indexOf(addr) < 0) {
+                servers.push(addr);
+              }
+            }
+          }
+        } catch (_e) {
+          // Skip unavailable net handle
         }
       }
       return servers.length > 0 ? servers : ['223.5.5.5', '119.29.29.29'];
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'collectSystemDns failed: %{public}s', JSON.stringify(err));
       return ['223.5.5.5', '119.29.29.29'];
+    }
+  }
+
+  private startNetworkMonitor(): void {
+    if (this.netConn !== undefined || this.destroyed) {
+      return;
+    }
+    try {
+      const nc = connection.createNetConnection();
+      const handleNetChange = (): void => {
+        if (this.destroyed || this.rpc === undefined) {
+          return;
+        }
+        this.collectSystemDns().then((servers: string[]) => {
+          if (this.destroyed || this.rpc === undefined) {
+            return;
+          }
+          const key = servers.join(',');
+          if (key === this.lastDnsKey) {
+            return;
+          }
+          this.lastDnsKey = key;
+          hilog.info(DOMAIN, TAG, 'Physical network changed, updating DNS: %{public}s', key);
+          this.rpc.callRaw(
+            'network.update',
+            `{"dnsServers":${JSON.stringify(servers)},"interfaceChanged":true}`,
+            5000,
+          ).catch((err: Error) => {
+            hilog.warn(DOMAIN, TAG, 'network.update failed: %{public}s', err.message);
+          });
+        }).catch(() => {});
+      };
+
+      nc.on('netAvailable', () => {
+        handleNetChange();
+      });
+      nc.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo) => {
+        const iface = info.connectionProperties?.interfaceName ?? '';
+        if (iface.indexOf('vpn') < 0) {
+          handleNetChange();
+        }
+      });
+      nc.register((err) => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, 'NetConnection register failed: %{public}s', JSON.stringify(err));
+        }
+      });
+      this.netConn = nc;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'startNetworkMonitor failed: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -66,7 +131,12 @@ export default class FlClashVpnAbility extends VpnExtensionAbility {
 
     // 1. Collect physical network DNS BEFORE creating TUN interface.
     const systemDns = await this.collectSystemDns();
+    this.lastDnsKey = systemDns.join(',');
     hilog.info(DOMAIN, TAG, 'System DNS: %{public}s', JSON.stringify(systemDns));
+
+    if (deviceInfo.sdkApiVersion < 22) {
+      throw new Error(`protectProcessNet requires API 22+ (current API ${deviceInfo.sdkApiVersion})`);
+    }
 
     // 2. Start Concord Rust core in this extension process.
     const rc = concord.startCore();
@@ -76,19 +146,13 @@ export default class FlClashVpnAbility extends VpnExtensionAbility {
 
     // 3. Protect extension process sockets from routing back into VPN.
     this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-    if (deviceInfo.sdkApiVersion >= 22) {
-      await this.vpnConnection.protectProcessNet();
-    }
+    await this.vpnConnection.protectProcessNet();
     const hostRc = concord.setPlatformHostProcessProtected();
     if (hostRc !== 0) {
       throw new Error(`concord.setPlatformHostProcessProtected() failed with code ${hostRc}`);
     }
 
-    // 4. Start Unix domain socket JSON-RPC server for EntryAbility UI.
-    const listenRc = concord.listen(socketPath, token);
-    hilog.info(DOMAIN, TAG, 'concord.listen(%{public}s) => %{public}d', socketPath, listenRc);
-
-    // 5. Open local in-process RPC session to bootstrap Core + Config + TUN + Engine.
+    // 4. Open local in-process RPC session to bootstrap Core + Config + TUN + Engine.
     const rpc = new ConcordRpcClient();
     if (!rpc.attachLocal()) {
       throw new Error('Failed to open local concord session');
@@ -160,21 +224,52 @@ export default class FlClashVpnAbility extends VpnExtensionAbility {
 
     await rpc.callRaw('engine.start', '{}');
     hilog.info(DOMAIN, TAG, 'engine.start OK — full proxy tunnel active');
+    if (this.destroyed) {
+      this.teardown().catch(() => {});
+      return;
+    }
+
+    // 6. Expose Unix domain socket JSON-RPC server ONLY after config.apply + TUN + engine are ready,
+    // so UI clients never dial IPC and query proxy.groups before config.apply completes.
+    const listenRc = concord.listen(socketPath, token);
+    hilog.info(DOMAIN, TAG, 'concord.listen(%{public}s) => %{public}d', socketPath, listenRc);
+    this.startNetworkMonitor();
+  }
+
+  private async teardown(): Promise<void> {
+    if (this.netConn !== undefined) {
+      const nc = this.netConn;
+      this.netConn = undefined;
+      nc.unregister(() => {});
+    }
+    const activeRpc = this.rpc;
+    this.rpc = undefined;
+    if (activeRpc !== undefined) {
+      try {
+        await Promise.all([
+          activeRpc.callRaw('tun.stop', '{}', 1500).catch(() => ''),
+          activeRpc.callRaw('engine.stop', '{}', 1500).catch(() => ''),
+        ]);
+      } finally {
+        activeRpc.close();
+      }
+    }
+    concord.listenStop();
+    concord.clearPlatformHost();
+    const conn = this.vpnConnection;
+    this.vpnConnection = undefined;
+    if (conn !== undefined) {
+      await conn.destroy().catch((err: Error) => {
+        hilog.error(DOMAIN, TAG, 'vpnConnection.destroy failed: %{public}s', err.message);
+      });
+    }
   }
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'FlClashVpnAbility onDestroy');
-    if (this.rpc !== undefined) {
-      this.rpc.callRaw('tun.stop', '{}', 2000).catch(() => {});
-      this.rpc.callRaw('engine.stop', '{}', 2000).catch(() => {});
-      this.rpc.close();
-      this.rpc = undefined;
-    }
-    concord.listenStop();
-    concord.clearPlatformHost();
-    this.vpnConnection?.destroy().catch((err: Error) => {
-      hilog.error(DOMAIN, TAG, 'vpnConnection.destroy failed: %{public}s', err.message);
+    this.destroyed = true;
+    this.teardown().catch((err: Error) => {
+      hilog.error(DOMAIN, TAG, 'teardown failed: %{public}s', err.message);
     });
-    this.vpnConnection = undefined;
   }
 }

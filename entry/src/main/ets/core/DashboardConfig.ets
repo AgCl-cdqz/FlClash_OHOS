@@ -274,6 +274,7 @@ export interface AppSettingsConfig {
   autoKeepAlive: boolean;
   colorMode: string; // 'system' | 'light' | 'dark'
   themeColor: string; // 'system' | 'blue' | 'emerald' | 'purple' | 'orange' | 'rose' | 'teal'
+  activeProfileId: string;
 }
 
 export class AppSettingsStore {
@@ -292,6 +293,7 @@ export class AppSettingsStore {
           autoKeepAlive: false,
           colorMode: 'system',
           themeColor: 'system',
+          activeProfileId: '',
         };
       }
       const parsed = JSON.parse(readTextFile(this.settingsPath)) as AppSettingsConfig;
@@ -304,6 +306,7 @@ export class AppSettingsStore {
         autoKeepAlive: parsed.autoKeepAlive === true,
         colorMode: colorMode,
         themeColor: themeColor,
+        activeProfileId: typeof parsed.activeProfileId === 'string' ? parsed.activeProfileId : '',
       };
     } catch (_err) {
       return {
@@ -312,6 +315,7 @@ export class AppSettingsStore {
         autoKeepAlive: false,
         colorMode: 'system',
         themeColor: 'system',
+        activeProfileId: '',
       };
     }
   }
